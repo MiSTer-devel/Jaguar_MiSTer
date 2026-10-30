@@ -31,7 +31,8 @@ module emu
 ///////// Default values for ports not used in this core /////////
 
 assign ADC_BUS  = 'Z;
-assign {UART_RTS, UART_TXD, UART_DTR} = 0;
+assign {UART_RTS, UART_DTR} = 0;
+assign UART_TXD = gamedrive_uart_txd;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 
 assign USER_OUT[0] = 1'b1;
@@ -54,7 +55,7 @@ assign BUTTONS = 0;
 
 wire save_busy;
 wire save_pending;
-assign LED_USER = ioctl_download | save_busy | save_pending;
+assign LED_USER = ioctl_download | save_busy | save_pending | gamedrive_led;
 
 `define FAST_CLOCK
 `include "rtl/defines.vh"
@@ -74,8 +75,10 @@ pll pll
 
 `ifdef FAST_CLOCK
 wire clk_sys = clk_106m;
+localparam SYS_CLK_HZ = 106363636;
 `else
 wire clk_sys = clk_53m;
+localparam SYS_CLK_HZ = 53181818;
 `endif
 
 wire clk_ram = clk_106m;
@@ -121,6 +124,7 @@ localparam CONF_STR = {
 	"-;",
 	"FS1,JAGJ64ROMBIN;",
 	"S1,CDI,Stream CD;",
+	"H5S4,IMGVHD,GameDrive SD;",
 	"-;",
 	"H2SC2,JMC,MemoryTrack Save;",
 	"H2-;",
@@ -142,7 +146,7 @@ localparam CONF_STR = {
 	"P2,Input Options;",
 	"P2-;",
 	"P2O[85],Numstick,Off,On;",
-	"P2O[83],Keyboard As P1,Off,On;",
+	"P2O[84:83],Keyboard,Off,As P1 Pad,Port 1 Keyboard;",
 	"P2O[86],Swap P1/P2,Off,On;",
 	"P2-;",
 	"P2O[21:20],Spinner Speed,Normal,Faster,Slow,Slower;",
@@ -206,6 +210,17 @@ wire  [7:0] ioctl_index;
 //reg         ioctl_wait;
 wire        ioctl_wait;
 wire [31:0] sd_lba;
+
+wire [31:0] gamedrive_sd_lba;
+wire        gamedrive_sd_rd;
+wire        gamedrive_sd_wr;
+wire        gamedrive_sd_ack;
+wire [15:0] gamedrive_sd_buff_din;
+wire        gamedrive_img_mounted;
+wire        gamedrive_uart_txd;
+wire        gamedrive_led;
+wire        gamedrive_reset_req;
+
 wire        sd_rd;
 wire        sd_wr;
 wire        sd_ack;
@@ -300,7 +315,7 @@ wire [15:0] memtrack_hps_addr;
 wire [15:0] memtrack_hps_q16;
 wire [31:0] memtrack_fastcache_q;
 
-hps_io #(.CONF_STR(CONF_STR), .PS2DIV(1000), .WIDE(1), .VDNUM(4)) hps_io
+hps_io #(.CONF_STR(CONF_STR), .PS2DIV(1000), .WIDE(1), .VDNUM(5)) hps_io
 (
 	.clk_sys(clk_sys),
 	.HPS_BUS(HPS_BUS),
@@ -337,7 +352,7 @@ hps_io #(.CONF_STR(CONF_STR), .PS2DIV(1000), .WIDE(1), .VDNUM(4)) hps_io
 
 	// .status_in({status[31:8],region_req,status[5:0]}),
 	// .status_set(region_set),
-	.status_menumask({11'd0,mouse_disabled,en216p,~memtrak_bios_exists,~gg_available,~bk_ena}),
+	.status_menumask({10'd0,status[30],mouse_disabled,en216p,~memtrak_bios_exists,~gg_available,~bk_ena}),
 	.info_req(j_info_req),
 	.info(j_info),
 
@@ -348,16 +363,16 @@ hps_io #(.CONF_STR(CONF_STR), .PS2DIV(1000), .WIDE(1), .VDNUM(4)) hps_io
 	.ioctl_dout(ioctl_data),
 	.ioctl_wait(ioctl_wait),
 
-	.sd_lba('{sd_lba, cd_hps_lba, memtrak_slot_lba, eeprom_lba}),
-	.sd_blk_cnt('{6'd0, 6'd0, 6'd0, 6'd0}),
-	.sd_rd({eeprom_rd, memtrak_slot_rd, cd_hps_req, sd_rd}),
-	.sd_wr({eeprom_wr, memtrak_slot_wr, 1'b0, sd_wr}),
-	.sd_ack({eeprom_ack, memtrak_slot_ack, cd_hps_ack, sd_ack}),
+	.sd_lba('{sd_lba, cd_hps_lba, memtrak_slot_lba, eeprom_lba, gamedrive_sd_lba}),
+	.sd_blk_cnt('{6'd0, 6'd0, 6'd0, 6'd0, 6'd0}),
+	.sd_rd({gamedrive_sd_rd, eeprom_rd, memtrak_slot_rd, cd_hps_req, sd_rd}),
+	.sd_wr({gamedrive_sd_wr, eeprom_wr, memtrak_slot_wr, 1'b0, sd_wr}),
+	.sd_ack({gamedrive_sd_ack, eeprom_ack, memtrak_slot_ack, cd_hps_ack, sd_ack}),
 	.sd_buff_addr(sd_buff_addr),
 	.sd_buff_dout(sd_buff_dout),
-	.sd_buff_din('{cart_save_sd_buff_din, 16'h0000, memtrak_save_sd_buff_din, eeprom_save_sd_buff_din}),
+	.sd_buff_din('{cart_save_sd_buff_din, 16'h0000, memtrak_save_sd_buff_din, eeprom_save_sd_buff_din, gamedrive_sd_buff_din}),
 	.sd_buff_wr(sd_buff_wr),
-	.img_mounted({eeprom_save_mount, memtrak_save_mount, cd_media_change, img_mounted}),
+	.img_mounted({gamedrive_img_mounted, eeprom_save_mount, memtrak_save_mount, cd_media_change, img_mounted}),
 	.img_readonly(img_readonly),
 	.img_size(img_size),
 
@@ -580,7 +595,7 @@ always @(posedge clk_sys) begin
 	end
 end
 
-wire reset = RESET | status[0] | buttons[1] | status[15] | cd_stream_reset;
+wire reset = RESET | status[0] | buttons[1] | status[15] | cd_stream_reset | gamedrive_reset_req;
 
 // MemoryTrack restoration spans 256 HPS block transactions. Keep the Jaguar
 // stopped until the final sector is in local RAM so the BIOS/game cannot inspect
@@ -681,7 +696,7 @@ reg memtrak_bios_exists = 0;
 wire active_video = !status[87];
 wire interlaced;
 
-jaguar jaguar_inst
+jaguar #(.SYS_CLK_HZ(SYS_CLK_HZ)) jaguar_inst
 (
 	.xresetl_in( xresetl ) ,	// input  xresetl
 	.cold_reset( ioctl_download ), // power cycle
@@ -793,6 +808,8 @@ jaguar jaguar_inst
 	.ntsc( ntsc ) ,
 
 	.ps2_mouse( ps2_mouse ) ,
+	.ps2_key( ps2_key ) ,
+	.keyboard_port1( status[84:83]==2 ) ,
 
 	.mouse_ena_1( status[6:5]==1 ) ,
 	.mouse_ena_2( status[6:5]==2 ) ,
@@ -806,7 +823,24 @@ jaguar jaguar_inst
 	.m68k_addr(m68k_addr),
 	.m68k_bus_do(m68k_bus_do),
 	.m68k_di(m68k_data),
-	.gamedrive_enable(gamedrive_enable)
+	.gamedrive_enable(gamedrive_enable),
+
+	.gamedrive_sd_lba       (gamedrive_sd_lba),
+	.gamedrive_sd_rd        (gamedrive_sd_rd),
+	.gamedrive_sd_wr        (gamedrive_sd_wr),
+	.gamedrive_sd_ack       (gamedrive_sd_ack),
+	.gamedrive_sd_buff_addr (sd_buff_addr),
+	.gamedrive_sd_buff_dout (sd_buff_dout),
+	.gamedrive_sd_buff_din  (gamedrive_sd_buff_din),
+	.gamedrive_sd_buff_wr   (sd_buff_wr),
+	.gamedrive_img_mounted  (gamedrive_img_mounted),
+	.gamedrive_img_readonly (img_readonly),
+	.gamedrive_img_size     (img_size),
+
+	.gamedrive_uart_txd     (gamedrive_uart_txd),
+	.gamedrive_uart_rxd     (UART_RXD),
+	.gamedrive_led          (gamedrive_led),
+	.gamedrive_reset_req    (gamedrive_reset_req)
 
 );
 

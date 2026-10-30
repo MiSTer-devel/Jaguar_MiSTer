@@ -1,5 +1,6 @@
-module jaguar
-(
+module jaguar #(
+	parameter SYS_CLK_HZ = 106363636
+) (
 	input               xresetl_in,
 	input               cold_reset,
 
@@ -76,6 +77,8 @@ module jaguar
 	input       [1:0]   lightgun_crosshair,
 
 	input       [24:0]  ps2_mouse,
+	input       [10:0]  ps2_key,
+	input               keyboard_port1,
 	input               mouse_ena_1,
 	input               mouse_ena_2,
 
@@ -125,6 +128,24 @@ module jaguar
 	output [15:0]       m68k_bus_do,
 	input [15:0]        m68k_di,
 	input               gamedrive_enable,
+
+	output       [31:0] gamedrive_sd_lba,
+	output              gamedrive_sd_rd,
+	output              gamedrive_sd_wr,
+	input               gamedrive_sd_ack,
+	input         [7:0] gamedrive_sd_buff_addr,
+	input        [15:0] gamedrive_sd_buff_dout,
+	output       [15:0] gamedrive_sd_buff_din,
+	input               gamedrive_sd_buff_wr,
+	input               gamedrive_img_mounted,
+	input               gamedrive_img_readonly,
+	input        [63:0] gamedrive_img_size,
+
+	output              gamedrive_uart_txd,
+	input               gamedrive_uart_rxd,
+	output              gamedrive_led,
+	output              gamedrive_reset_req,
+
 	input               active_video,
 	input               ntsc
 );
@@ -565,18 +586,37 @@ wire        gamedrive_oe;
 wire [15:0] gamedrive_rdata;
 
 
-gamedrive gamedrive_inst
+gamedrive #(.CLK_HZ(SYS_CLK_HZ)) gamedrive_inst
 (
-	.clk     (sys_clk),
-	.rst_n   (xresetl),
-	.enable  (gamedrive_enable),
-	.cs      (gamedrive_cs),
-	.rd      (gamedrive_rd),
-	.wr      (gamedrive_wr),
-	.addr    (abus_out[23:0]),
-	.wdata   (dbus[15:0]),
-	.rdata   (gamedrive_rdata),
-	.oe      (gamedrive_oe)
+	.clk          (sys_clk),
+	.rst_n        (xresetl),
+	.enable       (gamedrive_enable),
+	.cs           (gamedrive_cs),
+	.rd           (gamedrive_rd),
+	.wr           (gamedrive_wr),
+	.be           (~xwel[1:0]),
+	.addr         (abus_out[23:0]),
+	.wdata        (dbus[15:0]),
+	.rdata        (gamedrive_rdata),
+	.oe           (gamedrive_oe),
+
+	.sd_lba       (gamedrive_sd_lba),
+	.sd_rd        (gamedrive_sd_rd),
+	.sd_wr        (gamedrive_sd_wr),
+	.sd_ack       (gamedrive_sd_ack),
+	.sd_buff_addr (gamedrive_sd_buff_addr),
+	.sd_buff_dout (gamedrive_sd_buff_dout),
+	.sd_buff_din  (gamedrive_sd_buff_din),
+	.sd_buff_wr   (gamedrive_sd_buff_wr),
+	.img_mounted  (gamedrive_img_mounted),
+	.img_readonly (gamedrive_img_readonly),
+	.img_size     (gamedrive_img_size),
+
+	.uart_txd     (gamedrive_uart_txd),
+	.uart_rxd     (gamedrive_uart_rxd),
+
+	.led          (gamedrive_led),
+	.reset_req    (gamedrive_reset_req)
 );
 
 // The external data bus (ED) is driven when RW is high and XEXPL is low.
@@ -790,6 +830,23 @@ jaguar_lightgun lightgun_inst (
 	.lp0(lp0),
 	.lp1(lp1),
 	.draw_crosshair(draw_crosshair)
+);
+
+// Keyboard for Port 1
+wire       keyboard_port1_active;
+wire [5:0] keyboard_port1_row_n;
+
+jag_keyboard keyboard_port1_inst
+(
+	.clk     (sys_clk),
+	.reset   (~xresetl),
+	.enable  (keyboard_port1),
+
+	.ps2_key (ps2_key),
+
+	.col_n   (~j_xjoy_in[3] ? u374_reg[3:0] : 4'b1111),
+	.active  (keyboard_port1_active),
+	.row_n   (keyboard_port1_row_n)
 );
 
 // Team Tap for Port 1
@@ -1155,7 +1212,9 @@ assign joy[0] = cart_ee_do_oe ? cart_ee_do : 1'b1;
 assign joy[7:1] = ~j_xjoy_in[3] ? u374_reg[7:1] : 7'b1111_111;      // Port 1, pins 4:2. / Port 2, pins 4:1.
 
 // Select the appropriate row data based on Team Tap configuration
-wire [5:0] selected_joy1_row = team_tap_port1 ? team_tap_port1_row_n : joy1_row_n;
+wire [5:0] selected_joy1_row = keyboard_port1_active ? keyboard_port1_row_n :
+                               team_tap_port1        ? team_tap_port1_row_n :
+                                                       joy1_row_n;
 wire [5:0] selected_joy2_row = team_tap_port2 ? team_tap_port2_row_n : joy2_row_n;
 
 assign joy[8]  = selected_joy1_row[5];        // Port 1, pin 14. Mouse XB.
