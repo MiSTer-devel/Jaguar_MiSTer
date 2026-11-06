@@ -181,8 +181,8 @@ localparam CONF_STR = {
 	"-;",
 	"R0,Reset;",
 	"J1,A,B,C,Option,Pause,1,2,3,4,5,6,7,8,9,0,Star,Hash;",
-	"jn,Y,B,A,Select,Start;",
-	"jp,Y,B,A,Select,Start;",
+	"jn,Y,B,A,Select,Start,L3,RY_UP,R3,RX_LEFT,Misc1,RX_RIGHT,L,RY_DOWN,R,X,L2,R2;",
+	"jp,Y,B,A,Select,Start,L3,RY_UP,R3,RX_LEFT,Misc1,RX_RIGHT,L,RY_DOWN,R,X,L2,R2;",
 	"-;",
 	"I,",
 	"v,3;", // Increment to reset settings to defaults
