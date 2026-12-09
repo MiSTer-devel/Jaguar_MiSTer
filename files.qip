@@ -7,11 +7,14 @@ set_global_assignment -name VERILOG_FILE       rtl/nuked-68k/68k.v
 
 set_global_assignment -name VERILOG_FILE       rtl/jag_controller_mux.v
 set_global_assignment -name VERILOG_FILE       rtl/jag_team_tap.v
+set_global_assignment -name VERILOG_FILE       rtl/jag_keyboard.v
 set_global_assignment -name VERILOG_FILE       rtl/gamedrive.v
 set_global_assignment -name VERILOG_FILE       rtl/ps2_mouse.v
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/auto_crt_ar.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/jag_lightgun.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/numstick.sv
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/chip_id.sv
+set_global_assignment -name VERILOG_FILE       [file join $::quartus(quartus_rootpath) .. ip altera altchip_id source altchip_id.v]
 set_global_assignment -name VERILOG_FILE       rtl/eeprom_93c46_x16.v
 set_global_assignment -name VERILOG_FILE       rtl/tda1545a.v
 

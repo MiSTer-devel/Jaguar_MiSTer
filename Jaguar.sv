@@ -31,7 +31,8 @@ module emu
 ///////// Default values for ports not used in this core /////////
 
 assign ADC_BUS  = 'Z;
-assign {UART_RTS, UART_TXD, UART_DTR} = 0;
+assign {UART_RTS, UART_DTR} = 0;
+assign UART_TXD = gamedrive_uart_txd;
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 
 assign USER_OUT[0] = 1'b1;
@@ -54,7 +55,7 @@ assign BUTTONS = 0;
 
 wire save_busy;
 wire save_pending;
-assign LED_USER = ioctl_download | save_busy | save_pending;
+assign LED_USER = ioctl_download | save_busy | save_pending | gamedrive_led;
 
 `define FAST_CLOCK
 `include "rtl/defines.vh"
@@ -74,8 +75,10 @@ pll pll
 
 `ifdef FAST_CLOCK
 wire clk_sys = clk_106m;
+localparam SYS_CLK_HZ = 106363636;
 `else
 wire clk_sys = clk_53m;
+localparam SYS_CLK_HZ = 53181818;
 `endif
 
 wire clk_ram = clk_106m;
@@ -92,7 +95,10 @@ wire [11:0] video_ary = (!ar) ? auto_video_ary : 12'd0;
 wire       vcrop_en = status[88];
 wire [3:0] vcopt = status[92:89];
 wire [1:0] video_scale = status[94:93];
-wire       mouse_disabled = (status[6:5] == 2'd0);
+localparam PORT_PAD = 3'd0, PORT_MOUSE = 3'd1, PORT_KEYBOARD = 3'd2, PORT_SPINNER = 3'd3, PORT_TEAMTAP = 3'd4;
+wire [2:0] port1_device = status[46:44];
+wire [2:0] port2_device = status[49:47];
+wire       mouse_disabled = (port1_device != PORT_MOUSE) && (port2_device != PORT_MOUSE);
 reg        en216p = 0;
 reg  [4:0] voff = 0;
 
@@ -121,6 +127,7 @@ localparam CONF_STR = {
 	"-;",
 	"FS1,JAGJ64ROMBIN;",
 	"S1,CDI,Stream CD;",
+	"H5S4,IMGVHD,GameDrive SD;",
 	"-;",
 	"H2SC2,JMC,MemoryTrack Save;",
 	"H2-;",
@@ -141,13 +148,12 @@ localparam CONF_STR = {
 	// Input Options
 	"P2,Input Options;",
 	"P2-;",
-	"P2O[85],Numstick,Off,On;",
-	"P2O[83],Keyboard As P1,Off,On;",
+	"P2O[46:44],Port 1,Pad,Mouse,Keyboard,Spinner,Team Tap;",
+	"P2O[49:47],Port 2,Pad,Mouse,Keyboard,Spinner,Team Tap;",
 	"P2O[86],Swap P1/P2,Off,On;",
 	"P2-;",
 	"P2O[21:20],Spinner Speed,Normal,Faster,Slow,Slower;",
-	"P2O[33:32],Team Tap,Disabled,JoyPort1,JoyPort2;",
-	"P2O[6:5],Mouse,Disabled,JoyPort1,JoyPort2;",
+	"P2O[85],Numstick,Off,On;",
 	"P2-;",
 	"d4P2RM,P1+P2 Pause;",
 	"P2-;",
@@ -206,6 +212,19 @@ wire  [7:0] ioctl_index;
 //reg         ioctl_wait;
 wire        ioctl_wait;
 wire [31:0] sd_lba;
+
+wire [31:0] gamedrive_sd_lba;
+wire        gamedrive_sd_rd;
+wire        gamedrive_sd_wr;
+wire        gamedrive_sd_ack;
+wire [15:0] gamedrive_sd_buff_din;
+wire        gamedrive_img_mounted;
+wire        gamedrive_uart_txd;
+wire        gamedrive_led;
+wire        gamedrive_reset_req;
+wire        gamedrive_rom_we;
+wire        gamedrive_rom_flat;
+
 wire        sd_rd;
 wire        sd_wr;
 wire        sd_ack;
@@ -300,7 +319,7 @@ wire [15:0] memtrack_hps_addr;
 wire [15:0] memtrack_hps_q16;
 wire [31:0] memtrack_fastcache_q;
 
-hps_io #(.CONF_STR(CONF_STR), .PS2DIV(1000), .WIDE(1), .VDNUM(4)) hps_io
+hps_io #(.CONF_STR(CONF_STR), .PS2DIV(1000), .WIDE(1), .VDNUM(5)) hps_io
 (
 	.clk_sys(clk_sys),
 	.HPS_BUS(HPS_BUS),
@@ -337,7 +356,7 @@ hps_io #(.CONF_STR(CONF_STR), .PS2DIV(1000), .WIDE(1), .VDNUM(4)) hps_io
 
 	// .status_in({status[31:8],region_req,status[5:0]}),
 	// .status_set(region_set),
-	.status_menumask({11'd0,mouse_disabled,en216p,~memtrak_bios_exists,~gg_available,~bk_ena}),
+	.status_menumask({10'd0,status[30],mouse_disabled,en216p,~memtrak_bios_exists,~gg_available,~bk_ena}),
 	.info_req(j_info_req),
 	.info(j_info),
 
@@ -348,16 +367,16 @@ hps_io #(.CONF_STR(CONF_STR), .PS2DIV(1000), .WIDE(1), .VDNUM(4)) hps_io
 	.ioctl_dout(ioctl_data),
 	.ioctl_wait(ioctl_wait),
 
-	.sd_lba('{sd_lba, cd_hps_lba, memtrak_slot_lba, eeprom_lba}),
-	.sd_blk_cnt('{6'd0, 6'd0, 6'd0, 6'd0}),
-	.sd_rd({eeprom_rd, memtrak_slot_rd, cd_hps_req, sd_rd}),
-	.sd_wr({eeprom_wr, memtrak_slot_wr, 1'b0, sd_wr}),
-	.sd_ack({eeprom_ack, memtrak_slot_ack, cd_hps_ack, sd_ack}),
+	.sd_lba('{sd_lba, cd_hps_lba, memtrak_slot_lba, eeprom_lba, gamedrive_sd_lba}),
+	.sd_blk_cnt('{6'd0, 6'd0, 6'd0, 6'd0, 6'd0}),
+	.sd_rd({gamedrive_sd_rd, eeprom_rd, memtrak_slot_rd, cd_hps_req, sd_rd}),
+	.sd_wr({gamedrive_sd_wr, eeprom_wr, memtrak_slot_wr, 1'b0, sd_wr}),
+	.sd_ack({gamedrive_sd_ack, eeprom_ack, memtrak_slot_ack, cd_hps_ack, sd_ack}),
 	.sd_buff_addr(sd_buff_addr),
 	.sd_buff_dout(sd_buff_dout),
-	.sd_buff_din('{cart_save_sd_buff_din, 16'h0000, memtrak_save_sd_buff_din, eeprom_save_sd_buff_din}),
+	.sd_buff_din('{cart_save_sd_buff_din, 16'h0000, memtrak_save_sd_buff_din, eeprom_save_sd_buff_din, gamedrive_sd_buff_din}),
 	.sd_buff_wr(sd_buff_wr),
-	.img_mounted({eeprom_save_mount, memtrak_save_mount, cd_media_change, img_mounted}),
+	.img_mounted({gamedrive_img_mounted, eeprom_save_mount, memtrak_save_mount, cd_media_change, img_mounted}),
 	.img_readonly(img_readonly),
 	.img_size(img_size),
 
@@ -580,7 +599,7 @@ always @(posedge clk_sys) begin
 	end
 end
 
-wire reset = RESET | status[0] | buttons[1] | status[15] | cd_stream_reset;
+wire reset = RESET | status[0] | buttons[1] | status[15] | cd_stream_reset | gamedrive_reset_req;
 
 // MemoryTrack restoration spans 256 HPS block transactions. Keep the Jaguar
 // stopped until the final sector is in local RAM so the BIOS/game cannot inspect
@@ -681,7 +700,23 @@ reg memtrak_bios_exists = 0;
 wire active_video = !status[87];
 wire interlaced;
 
-jaguar jaguar_inst
+// The FPGA's chip ID, seed of the GameDrive cart serial. Read on the 50 MHz clock; it settles
+// once after start, so two flops carry it into clk_sys.
+wire [63:0] chip_id_50;
+reg  [63:0] chip_seed_s, chip_seed;
+
+chip_id chip_id
+(
+	.clk_50 (CLK_50M),
+	.id     (chip_id_50)
+);
+
+always @(posedge clk_sys) begin
+	chip_seed_s <= chip_id_50;
+	chip_seed   <= chip_seed_s;
+end
+
+jaguar #(.SYS_CLK_HZ(SYS_CLK_HZ)) jaguar_inst
 (
 	.xresetl_in( xresetl ) ,	// input  xresetl
 	.cold_reset( ioctl_download ), // power cycle
@@ -752,8 +787,11 @@ jaguar jaguar_inst
 	.spinner_0(spinner_p1),
 	.spinner_1(spinner_p2),
 	.spinner_speed(status[21:20]),
-	.team_tap_port1( status[33:32]==1 ),
-	.team_tap_port2( status[33:32]==2 ),
+	.spinner_ena_1( port1_device == PORT_SPINNER ),
+	.spinner_ena_2( port2_device == PORT_SPINNER ),
+	.team_tap_port1( port1_device == PORT_TEAMTAP ),
+	// Only five pads are wired, so a second tap falls back to player 5's pad.
+	.team_tap_port2( port2_device == PORT_TEAMTAP && port1_device != PORT_TEAMTAP ),
 	.lightgun_mode( lightgun_mode ),
 	.lightgun_crosshair( status[43:42] ),
 
@@ -766,7 +804,6 @@ jaguar jaguar_inst
 	.cd_ex( cd_inserted ),
 	.cd_latency_en( cd_latency_en ),
 	.b_override(override),
-	.maxc(max_compat),
 	.auto_eeprom(max_compat),
 	.addr_ch3(addr_ch3[23:0]),
 	.toc_addr(cd_toc_addr),
@@ -793,9 +830,12 @@ jaguar jaguar_inst
 	.ntsc( ntsc ) ,
 
 	.ps2_mouse( ps2_mouse ) ,
+	.ps2_key( ps2_key ) ,
+	.keyboard_port1( port1_device == PORT_KEYBOARD ) ,
+	.keyboard_port2( port2_device == PORT_KEYBOARD ) ,
 
-	.mouse_ena_1( status[6:5]==1 ) ,
-	.mouse_ena_2( status[6:5]==2 ) ,
+	.mouse_ena_1( port1_device == PORT_MOUSE ) ,
+	.mouse_ena_2( port2_device == PORT_MOUSE ) ,
 
 	.ddreq(1'b1 /*!status[54]*/),
 	.comlynx_tx( ser_data_out ) ,
@@ -806,21 +846,38 @@ jaguar jaguar_inst
 	.m68k_addr(m68k_addr),
 	.m68k_bus_do(m68k_bus_do),
 	.m68k_di(m68k_data),
-	.gamedrive_enable(gamedrive_enable)
+	.gamedrive_enable(gamedrive_enable),
+
+	.gamedrive_sd_lba       (gamedrive_sd_lba),
+	.gamedrive_sd_rd        (gamedrive_sd_rd),
+	.gamedrive_sd_wr        (gamedrive_sd_wr),
+	.gamedrive_sd_ack       (gamedrive_sd_ack),
+	.gamedrive_sd_buff_addr (sd_buff_addr),
+	.gamedrive_sd_buff_dout (sd_buff_dout),
+	.gamedrive_sd_buff_din  (gamedrive_sd_buff_din),
+	.gamedrive_sd_buff_wr   (sd_buff_wr),
+	.gamedrive_img_mounted  (gamedrive_img_mounted),
+	.gamedrive_img_readonly (img_readonly),
+	.gamedrive_img_size     (img_size),
+
+	.gamedrive_uart_txd     (gamedrive_uart_txd),
+	.gamedrive_uart_rxd     (UART_RXD),
+	.gamedrive_led          (gamedrive_led),
+	.gamedrive_reset_req    (gamedrive_reset_req),
+	.gamedrive_rom_we       (gamedrive_rom_we),
+	.gamedrive_rom_flat     (gamedrive_rom_flat),
+	.gamedrive_serial_seed  (chip_seed),
+	.gamedrive_serial_valid (|chip_seed)
 
 );
 
 wire aud_ce;
 
 reg p1p2pause_active;
-reg old_ps2_stb = 0;
-reg [20:0] keyboard_joystick = 0;
-wire keyboard_joystick_en = status[83];
 wire numstick_en = status[85];
 wire swap_p1p2 = status[86];
 wire [31:0] joystick_p1 = swap_p1p2 ? joystick_1 : joystick_0;
 wire [31:0] joystick_p2 = swap_p1p2 ? joystick_0 : joystick_1;
-wire [31:0] joystick_p1_combined = joystick_p1 | (keyboard_joystick_en ? {11'd0, keyboard_joystick} : 32'd0);
 wire [15:0] analog_p1_l = swap_p1p2 ? analog_1_l : analog_0_l;
 wire [15:0] analog_p1_r = swap_p1p2 ? analog_1_r : analog_0_r;
 wire [15:0] analog_p2_l = swap_p1p2 ? analog_0_l : analog_1_l;
@@ -828,10 +885,10 @@ wire [15:0] analog_p2_l = swap_p1p2 ? analog_0_l : analog_1_l;
 wire  [8:0] spinner_p1 = swap_p1p2 ? spinner_1 : spinner_0;
 wire  [8:0] spinner_p2 = swap_p1p2 ? spinner_0 : spinner_1;
 wire [31:0] joystick_0_mux = {
-	joystick_p1_combined[31:21],
-	(numstick_en ? numstick_keypad : joystick_p1_combined[20:9]),
-	(joystick_p1_combined[8] | p1p2pause_active),
-	joystick_p1_combined[7:0]
+	joystick_p1[31:21],
+	(numstick_en ? numstick_keypad : joystick_p1[20:9]),
+	(joystick_p1[8] | p1p2pause_active),
+	joystick_p1[7:0]
 };
 
 always @(posedge clk_sys) begin
@@ -853,37 +910,6 @@ always @(posedge clk_sys) begin
   end
 
 
-end
-
-always @(posedge clk_sys) begin
-	old_ps2_stb <= ps2_key[10];
-
-	if(old_ps2_stb != ps2_key[10]) begin
-		case (ps2_key[8:0])
-			9'h16B: keyboard_joystick[1]  <= ps2_key[9]; // Left
-			9'h172: keyboard_joystick[2]  <= ps2_key[9]; // Down
-			9'h174: keyboard_joystick[0]  <= ps2_key[9]; // Right
-			9'h175: keyboard_joystick[3]  <= ps2_key[9]; // Up
-			9'h00D: keyboard_joystick[7]  <= ps2_key[9]; // Tab -> Option
-			9'h05A: keyboard_joystick[8]  <= ps2_key[9]; // Enter -> Pause
-			9'h01A: keyboard_joystick[4]  <= ps2_key[9]; // Z -> A
-			9'h022: keyboard_joystick[5]  <= ps2_key[9]; // X -> B
-			9'h021: keyboard_joystick[6]  <= ps2_key[9]; // C -> C
-			9'h069: keyboard_joystick[9]  <= ps2_key[9]; // Num 1
-			9'h072: keyboard_joystick[10] <= ps2_key[9]; // Num 2
-			9'h07A: keyboard_joystick[11] <= ps2_key[9]; // Num 3
-			9'h06B: keyboard_joystick[12] <= ps2_key[9]; // Num 4
-			9'h073: keyboard_joystick[13] <= ps2_key[9]; // Num 5
-			9'h074: keyboard_joystick[14] <= ps2_key[9]; // Num 6
-			9'h06C: keyboard_joystick[15] <= ps2_key[9]; // Num 7
-			9'h075: keyboard_joystick[16] <= ps2_key[9]; // Num 8
-			9'h07D: keyboard_joystick[17] <= ps2_key[9]; // Num 9
-			9'h070: keyboard_joystick[18] <= ps2_key[9]; // Num 0
-			9'h07C: keyboard_joystick[19] <= ps2_key[9]; // Num *
-			9'h079: keyboard_joystick[20] <= ps2_key[9]; // Num +
-			default: ;
-		endcase
-	end
 end
 
 assign CLK_VIDEO = clk_sys;
@@ -1124,9 +1150,13 @@ wire cart_wrack;// = 1'b1;	// TESTING!!
 assign cart_wrack = sdram_ch2_ready;
 reg cart_diff;
 
-//32'h04040404; // 32 bit
-//32'h02020202; // 16 bit
-//32'h00000000; // 8 bit
+// ROM width from a header word at $400/$402, the MEMCON1 value the boot ROM uses: ROMWIDTH is bits
+// 2-1 of each byte (0 = 8-bit, 1 = 16-bit, 2-3 = 32/64-bit), e.g. $1A1A is 16-bit. Codes: 01 = 16-bit,
+// 10 = 8-bit, 00 = 32-bit, also when the two bytes disagree.
+function [1:0] rom_width(input [15:0] w);
+	rom_width = (w[10:9] != w[2:1]) ? 2'b00 : (w[2:1] == 2'd1) ? 2'b01 : (w[2:1] == 2'd0) ? 2'b10 : 2'b00;
+endfunction
+
 reg [1:0] cart_b = 0;
 reg [1:0] bios_b = 0;
 reg [1:0] nvme_b = 0;
@@ -1145,47 +1175,17 @@ begin
 			bios_m <= 1'b1;
 
 	if (loader_addr[23:1]==22'h000200 && loader_en && loader_wr && cart_index)
-		if (loader_data_bs[15:0]==16'h0202)
-			cart_b[1:0] <= 2'b01;
-		else if (loader_data_bs[15:0]==16'h0000)
-			cart_b[1:0] <= 2'b10;
-		else
-			cart_b[1:0] <= 2'b00;
+		cart_b <= rom_width(loader_data_bs);
 	if (loader_addr[23:1]==22'h000201 && loader_en && loader_wr && cart_index)
-		if (loader_data_bs[15:0]==16'h0202 && cart_b[1:0]==2'b01)
-			cart_b[1:0] <= 2'b01;
-		else if (loader_data_bs[15:0]==16'h0000 && cart_b[1:0]==2'b10)
-			cart_b[1:0] <= 2'b10;
-		else
-			cart_b[1:0] <= 2'b00;
+		cart_b <= (rom_width(loader_data_bs) == cart_b) ? cart_b : 2'b00;
 	if (loader_addr[23:1]==22'h000200 && loader_en && loader_wr && cdos_index)
-		if (loader_data_bs[15:0]==16'h0202)
-			bios_b[1:0] <= 2'b01;
-		else if (loader_data_bs[15:0]==16'h0000)
-			bios_b[1:0] <= 2'b10;
-		else
-			bios_b[1:0] <= 2'b00;
+		bios_b <= rom_width(loader_data_bs);
 	if (loader_addr[23:1]==22'h000201 && loader_en && loader_wr && cdos_index)
-		if (loader_data_bs[15:0]==16'h0202 && bios_b[1:0]==2'b01)
-			bios_b[1:0] <= 2'b01;
-		else if (loader_data_bs[15:0]==16'h0000 && bios_b[1:0]==2'b10)
-			bios_b[1:0] <= 2'b10;
-		else
-			bios_b[1:0] <= 2'b00;
+		bios_b <= (rom_width(loader_data_bs) == bios_b) ? bios_b : 2'b00;
 	if (loader_addr[23:1]==22'h000200 && loader_en && loader_wr && nvme_index)
-		if (loader_data_bs[15:0]==16'h0202)
-			nvme_b[1:0] <= 2'b01;
-		else if (loader_data_bs[15:0]==16'h0000)
-			nvme_b[1:0] <= 2'b10;
-		else
-			nvme_b[1:0] <= 2'b00;
+		nvme_b <= rom_width(loader_data_bs);
 	if (loader_addr[23:1]==22'h000201 && loader_en && loader_wr && nvme_index)
-		if (loader_data_bs[15:0]==16'h0202 && nvme_b[1:0]==2'b01)
-			nvme_b[1:0] <= 2'b01;
-		else if (loader_data_bs[15:0]==16'h0000 && nvme_b[1:0]==2'b10)
-			nvme_b[1:0] <= 2'b10;
-		else
-			nvme_b[1:0] <= 2'b00;
+		nvme_b <= (rom_width(loader_data_bs) == nvme_b) ? nvme_b : 2'b00;
 end
 
 wire [23:0] addr_ch3;
@@ -1438,12 +1438,63 @@ spram_byte_32x15 fastcache1
 `endif
 wire [31:0] cart_qs = memtrack_rdo1 ? 32'h00550055 : memtrack_ram ? memtrack_fastcache_q : (!os_rd_trig && !override && memtrack && !memtrack_ram) ? {cart_qsc[31:24],cart_qsc[23:16],cart_qsc[15:8],cart_qsc[7:0]} : cart_qsc;
 wire [31:0] cart_qsc;
-wire [23:1] cart_ch2_addr = (loader_en) ? loader_addr[23:1] | (os_index ? 23'h7F0000 : cdos_index ? 23'h7C0000 : nvme_index ? 23'h7E0000 : 23'h000000) : {1'b0,abus_out[22:20] & cart_mask[22:20],abus_out[19:2],memtrack_wr ? abus_out[1] : 1'b0} | (os_rd_trig ? 23'h7F0000 : override ? 23'h7C0000 : memtrack ? 23'h7E0000 : 23'h000000);
-wire        cart_ch2_addr_ext = (loader_en) ? (os_index | cdos_index | nvme_index) : (os_rd_trig | override | memtrack);
-wire [15:0] cart_ch2_din = (loader_en) ? loader_data_bs : dram_d[15:0];
-wire        cart_ch2_req = (loader_en) ? loader_wr & (cart_index || os_index || cdos_index || nvme_index) : os_rd_trig | cart_rd_trig;
-wire        cart_ch2_rnw = (loader_en) ? !loader_wr & (cart_index || os_index || cdos_index || nvme_index) : !memtrack_wrram;
-wire  [1:0] cart_ch2_be = (loader_en) ? 2'b11 : abus_out[1] ? ch1_be[1:0] : ch1_be[3:2];
+
+// GameDrive cart writes, allowed by GD_ROMWriteEnable. Each 16-bit half of a cart
+// write becomes one SDRAM write, issued once the controller has taken the last one.
+wire gd_cart_wr = gamedrive_rom_we && !memtrack && !override && !cart_ce_n && ram_write_req &&
+	abus_out[23] && (abus_out[22:20] < 3'd6);
+reg  old_gd_cart_wr;
+wire gd_cart_wr_trig = gd_cart_wr && (!old_gd_cart_wr || abus_out != old_abus_out);
+
+reg  [22:2] gd_wr_addr;
+reg  [31:0] gd_wr_data;     // even word, odd word
+reg   [3:0] gd_wr_be;
+reg   [1:0] gd_wr_pend = 2'b00;  // even word, odd word still to write
+reg         gd_wr_sent = 1'b0;   // a word is queued in the controller, maybe not taken yet
+reg         gd_wr_sent_odd;
+wire        sdram_ch2_busy;
+wire        cart_rd_any = cart_rd_trig || os_rd_trig;
+wire        gd_wr_odd = !gd_wr_pend[1];
+wire        gd_wr_go = |gd_wr_pend && !gd_wr_sent && !sdram_ch2_busy && !cart_rd_any && !loader_en;
+wire [15:0] gd_wr_word = gd_wr_odd ? gd_wr_data[15:0] : gd_wr_data[31:16];
+wire  [1:0] gd_wr_word_be = gd_wr_odd ? gd_wr_be[1:0] : gd_wr_be[3:2];
+
+always @(posedge clk_sys) begin
+	old_gd_cart_wr <= gd_cart_wr;
+	if (!xresetl) begin
+		gd_wr_pend <= 2'b00;
+		gd_wr_sent <= 1'b0;
+	end else if (gd_cart_wr_trig) begin
+		gd_wr_addr <= abus_out[22:2];
+		// A 16-bit write carries its word on D15-0 whichever half it targets.
+		gd_wr_data <= (|ch1_be[3:2] && |ch1_be[1:0]) ? dram_d[31:0] : {dram_d[15:0], dram_d[15:0]};
+		gd_wr_be   <= ch1_be[3:0];
+		gd_wr_pend <= {|ch1_be[3:2], |ch1_be[1:0]};
+		gd_wr_sent <= 1'b0;
+	end else if (gd_wr_go) begin
+		gd_wr_pend <= gd_wr_odd ? 2'b00 : {1'b0, gd_wr_pend[0]};
+		gd_wr_sent <= 1'b1;
+		gd_wr_sent_odd <= gd_wr_odd;
+	end else if (gd_wr_sent) begin
+		// A read replaces a word the controller has not taken yet, so send that word again.
+		if (cart_rd_any && sdram_ch2_busy)
+			gd_wr_pend <= gd_wr_pend | (gd_wr_sent_odd ? 2'b01 : 2'b10);
+		if (!sdram_ch2_busy || cart_rd_any)
+			gd_wr_sent <= 1'b0;
+	end
+end
+
+// Small ROMs mirror until a game pages or writes the GameDrive's 16 MB, which has no mirrors.
+wire  [2:0] cart_page_mask = gamedrive_rom_flat ? 3'h7 : cart_mask[22:20];
+
+wire [23:1] cart_ch2_addr = (loader_en) ? loader_addr[23:1] | (os_index ? 23'h7F0000 : cdos_index ? 23'h7C0000 : nvme_index ? 23'h7E0000 : 23'h000000) :
+	gd_wr_go ? {1'b0, gd_wr_addr[22:20] & cart_page_mask, gd_wr_addr[19:2], gd_wr_odd} :
+	{1'b0,abus_out[22:20] & cart_page_mask,abus_out[19:2],memtrack_wr ? abus_out[1] : 1'b0} | (os_rd_trig ? 23'h7F0000 : override ? 23'h7C0000 : memtrack ? 23'h7E0000 : 23'h000000);
+wire        cart_ch2_addr_ext = (loader_en) ? (os_index | cdos_index | nvme_index) : gd_wr_go ? 1'b0 : (os_rd_trig | override | memtrack);
+wire [15:0] cart_ch2_din = (loader_en) ? loader_data_bs : gd_wr_go ? gd_wr_word : dram_d[15:0];
+wire        cart_ch2_req = (loader_en) ? loader_wr & (cart_index || os_index || cdos_index || nvme_index) : cart_rd_any | gd_wr_go;
+wire        cart_ch2_rnw = (loader_en) ? !loader_wr & (cart_index || os_index || cdos_index || nvme_index) : !(memtrack_wrram || gd_wr_go);
+wire  [1:0] cart_ch2_be = (loader_en) ? 2'b11 : gd_wr_go ? gd_wr_word_be : abus_out[1] ? ch1_be[1:0] : ch1_be[3:2];
 wire        sdram_ch2_ready;
 sdram sdram
 (
@@ -1486,6 +1537,7 @@ sdram sdram
 	.ch2_rnw            (cart_ch2_rnw),     // 1 - read, 0 - write
 	.ch2_be             (cart_ch2_be), // could probably simplyfiy. code always writes 16 bits so if writing always 2'b11
 	.ch2_ready          (sdram_ch2_ready),
+	.ch2_busy           (sdram_ch2_busy),
 
 	.ch3_addr           (addr_ch3),
 	.ch3_dout           (),
