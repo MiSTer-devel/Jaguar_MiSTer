@@ -1150,9 +1150,13 @@ wire cart_wrack;// = 1'b1;	// TESTING!!
 assign cart_wrack = sdram_ch2_ready;
 reg cart_diff;
 
-//32'h04040404; // 32 bit
-//32'h02020202; // 16 bit
-//32'h00000000; // 8 bit
+// ROM width from a header word at $400/$402, the MEMCON1 value the boot ROM uses: ROMWIDTH is bits
+// 2-1 of each byte (0 = 8-bit, 1 = 16-bit, 2-3 = 32/64-bit), e.g. $1A1A is 16-bit. Codes: 01 = 16-bit,
+// 10 = 8-bit, 00 = 32-bit, also when the two bytes disagree.
+function [1:0] rom_width(input [15:0] w);
+	rom_width = (w[10:9] != w[2:1]) ? 2'b00 : (w[2:1] == 2'd1) ? 2'b01 : (w[2:1] == 2'd0) ? 2'b10 : 2'b00;
+endfunction
+
 reg [1:0] cart_b = 0;
 reg [1:0] bios_b = 0;
 reg [1:0] nvme_b = 0;
@@ -1171,47 +1175,17 @@ begin
 			bios_m <= 1'b1;
 
 	if (loader_addr[23:1]==22'h000200 && loader_en && loader_wr && cart_index)
-		if (loader_data_bs[15:0]==16'h0202)
-			cart_b[1:0] <= 2'b01;
-		else if (loader_data_bs[15:0]==16'h0000)
-			cart_b[1:0] <= 2'b10;
-		else
-			cart_b[1:0] <= 2'b00;
+		cart_b <= rom_width(loader_data_bs);
 	if (loader_addr[23:1]==22'h000201 && loader_en && loader_wr && cart_index)
-		if (loader_data_bs[15:0]==16'h0202 && cart_b[1:0]==2'b01)
-			cart_b[1:0] <= 2'b01;
-		else if (loader_data_bs[15:0]==16'h0000 && cart_b[1:0]==2'b10)
-			cart_b[1:0] <= 2'b10;
-		else
-			cart_b[1:0] <= 2'b00;
+		cart_b <= (rom_width(loader_data_bs) == cart_b) ? cart_b : 2'b00;
 	if (loader_addr[23:1]==22'h000200 && loader_en && loader_wr && cdos_index)
-		if (loader_data_bs[15:0]==16'h0202)
-			bios_b[1:0] <= 2'b01;
-		else if (loader_data_bs[15:0]==16'h0000)
-			bios_b[1:0] <= 2'b10;
-		else
-			bios_b[1:0] <= 2'b00;
+		bios_b <= rom_width(loader_data_bs);
 	if (loader_addr[23:1]==22'h000201 && loader_en && loader_wr && cdos_index)
-		if (loader_data_bs[15:0]==16'h0202 && bios_b[1:0]==2'b01)
-			bios_b[1:0] <= 2'b01;
-		else if (loader_data_bs[15:0]==16'h0000 && bios_b[1:0]==2'b10)
-			bios_b[1:0] <= 2'b10;
-		else
-			bios_b[1:0] <= 2'b00;
+		bios_b <= (rom_width(loader_data_bs) == bios_b) ? bios_b : 2'b00;
 	if (loader_addr[23:1]==22'h000200 && loader_en && loader_wr && nvme_index)
-		if (loader_data_bs[15:0]==16'h0202)
-			nvme_b[1:0] <= 2'b01;
-		else if (loader_data_bs[15:0]==16'h0000)
-			nvme_b[1:0] <= 2'b10;
-		else
-			nvme_b[1:0] <= 2'b00;
+		nvme_b <= rom_width(loader_data_bs);
 	if (loader_addr[23:1]==22'h000201 && loader_en && loader_wr && nvme_index)
-		if (loader_data_bs[15:0]==16'h0202 && nvme_b[1:0]==2'b01)
-			nvme_b[1:0] <= 2'b01;
-		else if (loader_data_bs[15:0]==16'h0000 && nvme_b[1:0]==2'b10)
-			nvme_b[1:0] <= 2'b10;
-		else
-			nvme_b[1:0] <= 2'b00;
+		nvme_b <= (rom_width(loader_data_bs) == nvme_b) ? nvme_b : 2'b00;
 end
 
 wire [23:0] addr_ch3;
