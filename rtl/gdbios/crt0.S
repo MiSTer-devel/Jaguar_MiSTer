@@ -13,7 +13,8 @@ _start:
 	.word   0x0100                  | BIOS version, BCD
 	.word   26                      | highest entry
 	bra.w   init                    | 1  Init
-	bra.w   fail                    | 2  InitGPURead
+	moveq   #0,%d1                  | 2  InitGPURead
+	bra.s   extgo
 	bra.w   version                 | 3  BIOSVersion
 	moveq   #ROM_CTL - 2,%d1        | 4  ROMWriteEnable
 	bra.s   romw
@@ -31,9 +32,12 @@ _start:
 	bsr.w   dispatch                | 14 FWrite
 	bsr.w   dispatch                | 15 FTell
 	bsr.w   dispatch                | 16 FSize
-	bra.w   fail                    | 17 FAsyncPos
-	bra.w   done                    | 18 FAsyncWait
-	bra.w   ok                      | 19 FAsyncActive
+	moveq   #4,%d1                  | 17 FAsyncPos
+	bra.s   extgo
+	moveq   #8,%d1                  | 18 FAsyncWait
+	bra.s   extgo
+	moveq   #12,%d1                 | 19 FAsyncActive
+	bra.s   extgo
 	bsr.w   dispatch                | 20 FInfo
 	bsr.w   dispatch                | 21 DOpen
 	bsr.w   dispatch                | 22 DRead
@@ -48,6 +52,11 @@ romw:
 	movea.l #HW_BASE,%a1
 	move.l  %d0,0(%a1,%d1.w)
 	rts
+
+| GPU read calls live in the extension ROM: entry d1 of its jump table.
+extgo:
+	movea.l #EXT,%a1
+	jmp     0(%a1,%d1.w)
 
 | Handler offsets, one per table entry from 7 on.
 handlers:

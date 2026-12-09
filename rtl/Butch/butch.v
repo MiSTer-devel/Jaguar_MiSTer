@@ -36,8 +36,6 @@ module _butch
 	input toc_wr,
 	input toc_done,
 	input force_music_cd,
-	input maxc,
-	output [23:0] addr_ch3,
 	output eeprom_cs,
 	output eeprom_sk,
 	output eeprom_dout,
@@ -509,7 +507,6 @@ reg old_aud_rd2;
 reg old_aud_rd3;
 assign audbus_out = aud_adds[29:0]; // max 64MB - old_aud_rd will delay one cycle to match aud_adds delay
 assign aud_ce = cd_en && old_aud_rd2; // give aud_rd two cycles for track offset fetch and addition
-assign addr_ch3 = maxc ? add_ch3 : max_ch3;
 
 reg hackwait;
 assign hackbus = 1'b0;//cd_en && aud_sess && (ain[23:8]==16'h002C) && hackwait;
@@ -539,9 +536,6 @@ wire fif_a1 = ain[5:2]==4'h9; // 0x24
 wire fif_a2 = ain[5:2]==4'hA; // 0x28
 wire fif_a = fif_a1 || fif_a2; // 0x24 or 0x28
 wire doe_fif = doe && fif_a;
-wire mem_a = ain[23:8]==16'hf160;
-reg [23:0] add_ch3;
-reg [23:0] max_ch3;
 
 reg old_doe_ds;
 reg old_doe_dsc;
@@ -1151,8 +1145,6 @@ begin
 		butch_reg[9] <= 0;
 		butch_reg[10] <= 0;
 		butch_reg[11] <= 0;
-		add_ch3[23:0] <= 24'h543210;
-		max_ch3[23:0] <= 24'h543210;
 		seek <= 8'h0;
 		i2s_rfifopos <= 5'h0;
 		i2s_wfifopos <= 5'h0;
@@ -2576,14 +2568,6 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			//    0xf6 Diagnostics
 			//    0xf7 Gain (Trigenta)
 			//    0xf8-0xf9 Jump Grooves
-		end
-	end
-	if (mem_a && ain[7:2]==6'h05) begin
-		if (aeven && !ewe0l) begin
-			add_ch3[23:16] <= din[23:16];
-		end
-		if (!aeven && !ewe0l) begin
-			add_ch3[15:0] <= din[15:0];
 		end
 	end
 	if (updpaus != 13'h00) begin

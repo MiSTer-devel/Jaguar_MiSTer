@@ -3,7 +3,8 @@
 // GD_Install downloads our BIOS blob through the SPI handshake at $F16002-$F16005.
 // The blob then does its own FAT work through the registers and RAM below.
 //
-//   $F16010-$F16033  control registers (word access)
+//   $F16010-$F16039  control registers (word access)
+//   $F16040-$F163FF  ROM: the BIOS extension and the GPU read handler
 //   $F16400-$F167FF  scratch RAM
 //   $F16800-$F16BFF  two 512-byte sector buffers, filled and drained by hps_io
 //   $F16C00-$F16FFF  RAM for the BIOS's own state
@@ -48,7 +49,11 @@ module gamedrive #(
 
 	output reg  [23:0] rom_pages = 24'h543210,  // cart bank per 1 MB window $800000-$DFFFFF, a nibble each
 	output reg         rom_we = 1'b0,           // console writes reach the cart image
-	output reg         rom_flat = 1'b0          // paging or writes used since reset: no small-ROM mirrors
+	output reg         rom_flat = 1'b0,         // paging or writes used since reset: no small-ROM mirrors
+	output reg         irq = 1'b0,              // a sector finished, to Jerry's external interrupt
+
+	input  wire [63:0] serial_seed,             // the FPGA's chip ID, for the cart serial
+	input  wire        serial_valid
 );
 
 	`include "rtl/gdbios/gdbios_size.vh"
@@ -71,6 +76,7 @@ module gamedrive #(
 
 	wire [11:0] reg_off = {addr[11:1], 1'b0};
 	wire        win_sel = (addr[11:10] != 2'b00);
+	wire        rom_sel = (addr[11:10] == 2'b00) & (addr[9:6] != 4'b0000);
 
 	assign oe = cs & enable & rd;
 
@@ -121,15 +127,27 @@ module gamedrive #(
 		end
 	endfunction
 
-	reg old_cs;
+	reg        old_cs;
+	reg [11:1] old_addr;
+	reg        old_wr;
+	reg        old_strobe;
+	reg  [1:0] wr_age;                  // clocks this access has had a byte lane, up to 2
+	reg        wr_done;
 
-	// One pulse per bus cycle. RAM writes wait for a byte lane so byte writes land in the right half.
+	// The select rising starts a bus cycle (the install handshake goes by that). The GPU's
+	// back-to-back cycles keep the select asserted, so an access also starts when the word address
+	// or the direction changes, or a byte lane comes on. A write is taken once per access, on its
+	// third clock with a byte lane, so byte writes land in the right half and the data has settled
+	// (a bus state lasts at least one 4-clock chip cycle).
 	wire cycle_start = enable & ~old_cs & cs;
-	wire reg_rd = cycle_start & rd & ~win_sel;
-	wire reg_wr = cycle_start & wr & ~win_sel;
+	wire wr_strobe   = enable & cs & wr & (|be);
+	wire acc_start   = cycle_start | (enable & cs & ((addr[11:1] != old_addr) | (wr != old_wr))) |
+	                   (wr_strobe & ~old_strobe);
+	wire wr_take     = wr_strobe & (wr_age == 2'd2) & ~wr_done & ~acc_start;
 
-	reg  ram_wr_done;
-	wire ram_wr = enable & cs & wr & win_sel & (|be) & ~ram_wr_done;
+	wire reg_rd = acc_start & rd & ~win_sel;
+	wire reg_wr = wr_take & ~win_sel;
+	wire ram_wr = wr_take & win_sel;
 
 	// ---------------------------------------------------------------------------------------------
 	// Scratch RAM, sector buffers and BIOS RAM, one block RAM per byte lane.
@@ -179,6 +197,7 @@ module gamedrive #(
 	reg [15:0] lba_hi = 16'd0;
 
 	wire sd_cmd_wr = reg_wr & (reg_off == 12'h01C);
+	reg  sd_done = 1'b0;    // one cycle as a transfer finishes
 
 	always @(posedge clk) begin
 		if (img_mounted) begin
@@ -194,14 +213,16 @@ module gamedrive #(
 		if (reg_wr & ~sd_busy & (reg_off == 12'h010)) lba_hi <= wdata;
 		if (reg_wr & ~sd_busy & (reg_off == 12'h012)) sd_lba <= {lba_hi, wdata};
 
-		if (sd_cmd_wr & ~sd_busy & (wdata[1:0] != 2'b00)) begin
+		sd_done <= 1'b0;
+		if (sd_cmd_wr & ~sd_busy & (wdata[2:0] != 3'b000)) begin
 			if (~mounted | (wdata[1] & readonly)) begin
 				sd_error <= 1'b1;
 			end else begin
 				sd_error <= 1'b0;
 				sd_buf   <= wdata[8];
-				sd_rd    <= wdata[0];
+				sd_rd    <= wdata[0] | wdata[2];
 				sd_wr    <= wdata[1];
+				if (wdata[2]) sd_lba <= sd_lba + 32'd1;
 				sd_busy  <= 1'b1;
 				sd_acked <= 1'b0;
 			end
@@ -214,6 +235,7 @@ module gamedrive #(
 		end else if (sd_acked) begin
 			sd_busy  <= 1'b0;
 			sd_acked <= 1'b0;
+			sd_done  <= 1'b1;
 		end
 	end
 
@@ -394,6 +416,74 @@ module gamedrive #(
 	end
 
 	// ---------------------------------------------------------------------------------------------
+	// Sector interrupt for GPU reads: set as a transfer finishes while enabled, cleared by any
+	// write to the control register, so each sector gives Jerry a new rising edge.
+
+	reg irq_en = 1'b0;
+
+	always @(posedge clk) begin
+		if (!rst_n || ~enable) begin
+			irq_en <= 1'b0;
+			irq    <= 1'b0;
+		end else begin
+			if (reg_wr & (reg_off == 12'h034)) begin
+				irq_en <= wdata[0];
+				irq    <= sd_done & wdata[0];
+			end else if (sd_done & irq_en) begin
+				irq    <= 1'b1;
+			end
+		end
+	end
+
+	// ---------------------------------------------------------------------------------------------
+	// Cart serial for GD_GetCartSerial: 16 bytes from the chip ID, the two states of an xorshift64
+	// run after its 4th and 8th steps. Write the word number to $F16036, read the word at $F16038.
+
+	reg  [127:0] serial = 128'd0;
+	reg   [63:0] ser_x = 64'd0;
+	reg   [63:0] ser_seed = 64'd0;
+	reg    [3:0] ser_step = 4'd0;
+	reg          ser_have = 1'b0;
+	reg    [2:0] serial_idx = 3'd0;
+	wire  [63:0] ser_x1 = ser_x ^ (ser_x << 13);
+	wire  [63:0] ser_x2 = ser_x1 ^ (ser_x1 >> 7);
+	wire  [63:0] ser_x3 = ser_x2 ^ (ser_x2 << 17);
+
+	always @(posedge clk) begin
+		if (serial_valid & (~ser_have | (serial_seed != ser_seed))) begin
+			ser_have <= 1'b1;
+			ser_seed <= serial_seed;
+			ser_x    <= serial_seed ^ 64'h4D69535465724744;     // mixed with "MiSTerGD"
+			ser_step <= 4'd0;
+		end else if (ser_step != 4'd8) begin
+			ser_x    <= ser_x3;
+			ser_step <= ser_step + 4'd1;
+			if (ser_step == 4'd3) serial[127:64] <= ser_x3;
+			if (ser_step == 4'd7) serial[63:0]   <= ser_x3;
+		end
+
+		if (reg_wr & (reg_off == 12'h036))
+			serial_idx <= wdata[2:0];
+	end
+
+	// ---------------------------------------------------------------------------------------------
+	// BIOS extension ROM, 16-bit words from $F16000; the first 64 bytes sit under the registers.
+
+	wire [15:0] ext_q;
+
+	spram_sz #(
+		.addr_width    (9),
+		.data_width    (16),
+		.numwords      (512),
+		.mem_init_file ("rtl/gdbios/gdext.mif"),
+		.mem_name      ("GDEX")
+	) ext_rom (
+		.clock   (clk),
+		.address (addr[9:1]),
+		.q       (ext_q)
+	);
+
+	// ---------------------------------------------------------------------------------------------
 	// Console reset request, held long enough for the reset chain to see it.
 
 	reg [15:0] reset_cnt = 16'd0;
@@ -412,11 +502,15 @@ module gamedrive #(
 
 	reg [15:0] rdata_r;
 
-	assign rdata = win_sel ? {ram_hi_a, ram_lo_a} : rdata_r;
+	assign rdata = win_sel ? {ram_hi_a, ram_lo_a} : rom_sel ? ext_q : rdata_r;
 
 	always @(posedge clk) begin
-		old_cs <= cs;
-		ram_wr_done <= cs & (ram_wr_done | ram_wr);
+		old_cs     <= cs;
+		old_addr   <= addr[11:1];
+		old_wr     <= wr;
+		old_strobe <= wr_strobe;
+		wr_age     <= (wr_strobe & ~acc_start) ? wr_age + {1'b0, wr_age != 2'd2} : {1'b0, wr_strobe};
+		wr_done    <= ~acc_start & cs & (wr_done | wr_take);
 
 		if (reg_wr & (reg_off == 12'h024))
 			led <= wdata[0];
@@ -435,6 +529,8 @@ module gamedrive #(
 				12'h028: rdata_r <= 16'h4D47;
 				12'h02A: rdata_r <= 16'h0002;
 				12'h02E: rdata_r <= {15'd0, rom_we};
+				12'h034: rdata_r <= {14'd0, irq, irq_en};
+				12'h038: rdata_r <= serial[8'd127 - {serial_idx, 4'd0} -: 16];
 				default: ;
 			endcase
 		end

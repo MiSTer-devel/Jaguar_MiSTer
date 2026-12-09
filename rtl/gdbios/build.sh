@@ -1,12 +1,15 @@
 #!/bin/sh
 # Builds the GameDrive BIOS blob: gdbios.bin plus gdbios.mif, gdbios.hex and
 # gdbios_size.vh for the core. Fails if the blob is not position independent
-# or does not fit the 4096-byte install buffer.
+# or does not fit the 4096-byte install buffer. Then the extension ROM
+# (ext.S + gpuread.s, linked at $F16040): gdext.bin, gdext.mif, gdext.hex.
+# Needs rmac (RMAC= or on PATH) for the GPU handler.
 set -eu
 
 SRC=$(cd "$(dirname "$0")" && pwd)
 OUT=${GDBIOS_OBJ:-$SRC/../../.agents/tmp/gdbios_build}
 CROSS=${CROSS:-m68k-elf-}
+RMAC=${RMAC:-rmac}
 ASFLAGS="-m68000 -Wa,--fatal-warnings"
 LIMIT=4096
 
@@ -55,3 +58,29 @@ with open(f"{src}/gdbios.hex", "w") as f:
 with open(f"{src}/gdbios_size.vh", "w") as f:
 	f.write(f"localparam GDBIOS_BYTES = {len(blob)};\nlocalparam GDBIOS_DEPTH = {depth};\n")
 EOF
+
+# The extension: blob routines at their offsets, the GPU handler, all linked at $F16040.
+${CROSS}nm "$OUT/gdbios_0.elf" | awk '$3 ~ /^(h_fread|fh|seek|flush_all|fat_get)$/ {
+	print "\t.equ    OFF_" $3 ", 0x" $1 }' > "$OUT/blobsyms.inc"
+[ "$(wc -l < "$OUT/blobsyms.inc")" -eq 5 ] || { echo "gdext: blob symbols missing" >&2; exit 1; }
+command -v "$RMAC" >/dev/null 2>&1 || { echo "gdext: rmac not found (set RMAC=)" >&2; exit 1; }
+"$RMAC" -fe -o "$OUT/gpuread.o" "$SRC/gpuread.s"
+${CROSS}gcc $ASFLAGS -I"$OUT" -c "$SRC/ext.S" -o "$OUT/ext.o"
+${CROSS}ld -nostdlib --no-warn-rwx-segments -T "$SRC/ext.ld" -o "$OUT/gdext.elf" "$OUT/ext.o" "$OUT/gpuread.o"
+${CROSS}objcopy -O binary "$OUT/gdext.elf" "$SRC/gdext.bin"
+python3 - "$SRC" <<'PY'
+import sys
+src = sys.argv[1]
+img = open(f"{src}/gdext.bin", "rb").read()
+data = bytes(0x40) + img                        # (the first 64 bytes sit under the registers)
+data += bytes(1024 - len(data))
+words = [data[i] << 8 | data[i + 1] for i in range(0, 1024, 2)]
+with open(f"{src}/gdext.mif", "w") as f:
+	f.write("WIDTH=16;\nDEPTH=512;\nADDRESS_RADIX=HEX;\nDATA_RADIX=HEX;\nCONTENT BEGIN\n")
+	for i, w in enumerate(words):
+		f.write(f"\t{i:03X} : {w:04X};\n")
+	f.write("END;\n")
+with open(f"{src}/gdext.hex", "w") as f:
+	f.write("".join(f"{w:04X}\n" for w in words))
+print(f"gdext: {len(img)} of 960 bytes")
+PY

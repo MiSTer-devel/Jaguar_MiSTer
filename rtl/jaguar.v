@@ -71,6 +71,8 @@ module jaguar #(
 	input       [8:0]   spinner_0,
 	input       [8:0]   spinner_1,
 	input       [1:0]   spinner_speed,
+	input               spinner_ena_1,
+	input               spinner_ena_2,
 	input               team_tap_port1,
 	input               team_tap_port2,
 	input       [1:0]   lightgun_mode,
@@ -79,6 +81,7 @@ module jaguar #(
 	input       [24:0]  ps2_mouse,
 	input       [10:0]  ps2_key,
 	input               keyboard_port1,
+	input               keyboard_port2,
 	input               mouse_ena_1,
 	input               mouse_ena_2,
 
@@ -88,7 +91,6 @@ module jaguar #(
 	output              startcas,
 
 // NOT_NETLIST
-	input maxc,
 	input               auto_eeprom,
 	output      [23:0]  addr_ch3,
 	input       [9:0]   toc_addr,
@@ -147,6 +149,8 @@ module jaguar #(
 	output              gamedrive_reset_req,
 	output              gamedrive_rom_we,
 	output              gamedrive_rom_flat,
+	input        [63:0] gamedrive_serial_seed,   // the FPGA's chip ID
+	input               gamedrive_serial_valid,
 
 	input               active_video,
 	input               ntsc
@@ -181,13 +185,15 @@ assign comlynx_tx = j_xserout;
 // Note: Turns out the custom chips use synchronous resets.
 // So these clocks need to be left running during reset, else the core won't start up correctly the next time the HPS resets it. ElectronAsh.
 
-reg [1:0] clkdiv = 0;
+reg [1:0] clkdiv = 2'd3;               // with ce_26_6_p3 set, p0 comes next
 
 wire xpclk;                         // Processor (Tom & Jerry) Clock.
 wire xvclk;                         // Video Clock.
 wire tlw;                           // Transparent Latch Write?
 
 reg xresetl = 1'b1;
+reg rst_req = 1'b1;                 // a reset was asked for since the last release
+reg rst_tlw = 1'b0;                 // a tlw has passed in this reset
 
 reg ce_26_6_p0 = 0;
 reg ce_26_6_p1 = 0;
@@ -212,15 +218,20 @@ always @(posedge sys_clk) begin
 		end
 	end
 
-	xresetl <= xresetl_in;
-
-	// Reduce non-deterministic behavior. Start one before TLW, then tick, so we never miss an edge.
-	if (~xresetl && xresetl_in) begin
-		clkdiv <= 2'b10;
-		ce_26_6_p0 <= 0;
-		ce_26_6_p1 <= 0;
-		ce_26_6_p2 <= 1;
-		ce_26_6_p3 <= 0;
+	// Reset moves only on fixed phases, so the rotation never jumps: it falls into a p0 cycle
+	// (reset-edge loads land on the xvclk edge) and rises into a p2 cycle (tlw comes first),
+	// once the chips have seen a tlw in reset. A short request is held until then.
+	if (~xresetl_in)
+		rst_req <= 1'b1;
+	if (xresetl & ce_26_6_p3 & rst_req) begin
+		xresetl <= 1'b0;
+		rst_tlw <= 1'b0;
+	end
+	if (~xresetl & ce_26_6_p3)
+		rst_tlw <= 1'b1;
+	if (~xresetl & ce_26_6_p1 & rst_tlw & xresetl_in) begin
+		xresetl <= 1'b1;
+		rst_req <= 1'b0;
 		pix_ce_div_reg <= 0;
 	end
 end
@@ -313,6 +324,7 @@ wire            j_xserin;
 wire            j_xdtackl;
 wire            j_xi2srxd;
 wire    [1:0]   j_xeint;
+wire            gamedrive_irq;
 wire            j_xtest;
 wire            j_xchrin;
 wire            j_xresetil;
@@ -463,8 +475,8 @@ assign j_xwel_0 = xwel[0];              // Write Enable
 
 assign j_xdtackl = xdtackl;             // Data Acknowledge from Tom (also goes to the 68K)
 //assign j_xi2srxd = 1'b1;                // (Async?) I2S receive
-// External interrupt input follows Butch directly.
-assign j_xeint[0] = b_eint;
+// External interrupt 0 is the cart slot's: Butch's or the GameDrive's.
+assign j_xeint[0] = b_eint | gamedrive_irq;
 assign j_xeint[1] = 1'b1;               // External Interrupt
 assign j_xtest = 1'b0;                  // "test" pins on both Tom and Jerry are tied to GND on the Jag
 assign j_xchrin = 1'b1;                 // Not used
@@ -587,7 +599,6 @@ wire        gamedrive_wr = e_dbus_we;
 wire        gamedrive_oe;
 wire [15:0] gamedrive_rdata;
 wire [23:0] gamedrive_rom_pages;
-wire [23:0] b_addr_ch3;
 
 
 gamedrive #(.CLK_HZ(SYS_CLK_HZ)) gamedrive_inst
@@ -624,11 +635,15 @@ gamedrive #(.CLK_HZ(SYS_CLK_HZ)) gamedrive_inst
 
 	.rom_pages    (gamedrive_rom_pages),
 	.rom_we       (gamedrive_rom_we),
-	.rom_flat     (gamedrive_rom_flat)
+	.rom_flat     (gamedrive_rom_flat),
+	.irq          (gamedrive_irq),
+
+	.serial_seed  (gamedrive_serial_seed),
+	.serial_valid (gamedrive_serial_valid)
 );
 
-// The GameDrive owns the cart page map while it is enabled.
-assign addr_ch3 = gamedrive_enable ? gamedrive_rom_pages : b_addr_ch3;
+// The GameDrive owns the cart page map; identity while it is disabled.
+assign addr_ch3 = gamedrive_rom_pages;
 
 // The external data bus (ED) is driven when RW is high and XEXPL is low.
 wire [7:0] e_dbus_7_0 =
@@ -1063,6 +1078,23 @@ jag_team_tap team_tap_port2_inst (
 	.but_d_hash(joystick_4[20])
 );
 
+// Keyboard for Port 2
+wire       keyboard_port2_active;
+wire [5:0] keyboard_port2_row_n;
+
+jag_keyboard keyboard_port2_inst
+(
+	.clk     (sys_clk),
+	.reset   (~xresetl),
+	.enable  (keyboard_port2),
+
+	.ps2_key (ps2_key),
+
+	.col_n   (~j_xjoy_in[3] ? joy2_col_reversed : 4'b1111),
+	.active  (keyboard_port2_active),
+	.row_n   (keyboard_port2_row_n)
+);
+
 // Standard controller mux instances (used when Team Tap is not active)
 wire [5:0] joy2_row_n;
 wire [5:0] joy1_row_n;
@@ -1073,8 +1105,8 @@ jag_controller_mux controller_mux_1
 	.col_n      (~j_xjoy_in[3] ? u374_reg[3:0] : 4'b1111),
 	.row_n      (joy1_row_n),
 
-	.but_right  ((!mouse_ena_1) ? joystick_0[0] | sp_out0[0] : mouseY[0]),
-	.but_left   ((!mouse_ena_1) ? joystick_0[1] | sp_out0[1] : mouseY[1]),
+	.but_right  ((!mouse_ena_1) ? joystick_0[0] | (spinner_ena_1 & sp_out0[0]) : mouseY[0]),
+	.but_left   ((!mouse_ena_1) ? joystick_0[1] | (spinner_ena_1 & sp_out0[1]) : mouseY[1]),
 	.but_down   ((!mouse_ena_1) ? joystick_0[2] : mouseX[1]),
 	.but_up     ((!mouse_ena_1) ? joystick_0[3] : mouseX[0]),
 	.but_a      ((!mouse_ena_1) ? joystick_0[4] : joystick_0[4] | ~mouseButton_l),
@@ -1100,15 +1132,15 @@ jag_controller_mux controller_mux_2
 (
 	.col_n      (~j_xjoy_in[3] ? joy2_col_reversed : 4'b1111),
 	.row_n      (joy2_row_n),
-	.but_right  ((!mouse_ena_2) ? (team_tap_port1 ? joystick_4[0] : joystick_1[0]) | sp_out1[0] : mouseY[0]),
-	.but_left   ((!mouse_ena_2) ? (team_tap_port1 ? joystick_4[1] : joystick_1[1]) | sp_out1[1] : mouseY[1]),
+	.but_right  ((!mouse_ena_2) ? (team_tap_port1 ? joystick_4[0] : joystick_1[0]) | (spinner_ena_2 & sp_out1[0]) : mouseY[0]),
+	.but_left   ((!mouse_ena_2) ? (team_tap_port1 ? joystick_4[1] : joystick_1[1]) | (spinner_ena_2 & sp_out1[1]) : mouseY[1]),
 	.but_down   ((!mouse_ena_2) ? (team_tap_port1 ? joystick_4[2] : joystick_1[2]) : mouseX[1]),
 	.but_up     ((!mouse_ena_2) ? (team_tap_port1 ? joystick_4[3] : joystick_1[3]) : mouseX[0]),
 	.but_a      ((!mouse_ena_2) ? (team_tap_port1 ? joystick_4[4] : joystick_1[4]) : joystick_1[4] | ~mouseButton_l),
 	.but_b      (team_tap_port1 ? joystick_4[5] : joystick_1[5]),
 	.but_c      (team_tap_port1 ? joystick_4[6] : joystick_1[6]),
 	.but_option (team_tap_port1 ? joystick_4[7] : joystick_1[7]),
-	.but_pause  ((!mouse_ena_2) ? (team_tap_port2 ? joystick_4[8] : joystick_1[8]) : ~mouseButton_r),
+	.but_pause  ((!mouse_ena_2) ? (team_tap_port1 ? joystick_4[8] : joystick_1[8]) : ~mouseButton_r),
 	.but_1      (team_tap_port1 ? joystick_4[9] : joystick_1[9]),
 	.but_2      (team_tap_port1 ? joystick_4[10] : joystick_1[10]),
 	.but_3      (team_tap_port1 ? joystick_4[11] : joystick_1[11]),
@@ -1226,7 +1258,9 @@ assign joy[7:1] = ~j_xjoy_in[3] ? u374_reg[7:1] : 7'b1111_111;      // Port 1, p
 wire [5:0] selected_joy1_row = keyboard_port1_active ? keyboard_port1_row_n :
                                team_tap_port1        ? team_tap_port1_row_n :
                                                        joy1_row_n;
-wire [5:0] selected_joy2_row = team_tap_port2 ? team_tap_port2_row_n : joy2_row_n;
+wire [5:0] selected_joy2_row = keyboard_port2_active ? keyboard_port2_row_n :
+                               team_tap_port2        ? team_tap_port2_row_n :
+                                                       joy2_row_n;
 
 assign joy[8]  = selected_joy1_row[5];        // Port 1, pin 14. Mouse XB.
 assign joy[9]  = selected_joy1_row[4];        // Port 1, pin 13. Mouse XA.
@@ -1573,8 +1607,6 @@ _butch butch_inst
 	.eeprom_sk       (b_ee_sk),
 	.eeprom_dout     (b_ee_din),
 	.eeprom_din      (b_ee_dout),
-	.maxc            (maxc),
-	.addr_ch3        (b_addr_ch3),
 	.dohacks         (dohacks),
 	.hackbus         (hackbus),
 	.hackbus1        (hackbus1),

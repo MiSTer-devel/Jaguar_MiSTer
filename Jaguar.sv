@@ -95,7 +95,10 @@ wire [11:0] video_ary = (!ar) ? auto_video_ary : 12'd0;
 wire       vcrop_en = status[88];
 wire [3:0] vcopt = status[92:89];
 wire [1:0] video_scale = status[94:93];
-wire       mouse_disabled = (status[6:5] == 2'd0);
+localparam PORT_PAD = 3'd0, PORT_MOUSE = 3'd1, PORT_KEYBOARD = 3'd2, PORT_SPINNER = 3'd3, PORT_TEAMTAP = 3'd4;
+wire [2:0] port1_device = status[46:44];
+wire [2:0] port2_device = status[49:47];
+wire       mouse_disabled = (port1_device != PORT_MOUSE) && (port2_device != PORT_MOUSE);
 reg        en216p = 0;
 reg  [4:0] voff = 0;
 
@@ -145,13 +148,12 @@ localparam CONF_STR = {
 	// Input Options
 	"P2,Input Options;",
 	"P2-;",
-	"P2O[85],Numstick,Off,On;",
-	"P2O[84:83],Keyboard,Off,As P1 Pad,Port 1 Keyboard;",
+	"P2O[46:44],Port 1,Pad,Mouse,Keyboard,Spinner,Team Tap;",
+	"P2O[49:47],Port 2,Pad,Mouse,Keyboard,Spinner,Team Tap;",
 	"P2O[86],Swap P1/P2,Off,On;",
 	"P2-;",
 	"P2O[21:20],Spinner Speed,Normal,Faster,Slow,Slower;",
-	"P2O[33:32],Team Tap,Disabled,JoyPort1,JoyPort2;",
-	"P2O[6:5],Mouse,Disabled,JoyPort1,JoyPort2;",
+	"P2O[85],Numstick,Off,On;",
 	"P2-;",
 	"d4P2RM,P1+P2 Pause;",
 	"P2-;",
@@ -698,6 +700,22 @@ reg memtrak_bios_exists = 0;
 wire active_video = !status[87];
 wire interlaced;
 
+// The FPGA's chip ID, seed of the GameDrive cart serial. Read on the 50 MHz clock; it settles
+// once after start, so two flops carry it into clk_sys.
+wire [63:0] chip_id_50;
+reg  [63:0] chip_seed_s, chip_seed;
+
+chip_id chip_id
+(
+	.clk_50 (CLK_50M),
+	.id     (chip_id_50)
+);
+
+always @(posedge clk_sys) begin
+	chip_seed_s <= chip_id_50;
+	chip_seed   <= chip_seed_s;
+end
+
 jaguar #(.SYS_CLK_HZ(SYS_CLK_HZ)) jaguar_inst
 (
 	.xresetl_in( xresetl ) ,	// input  xresetl
@@ -769,8 +787,11 @@ jaguar #(.SYS_CLK_HZ(SYS_CLK_HZ)) jaguar_inst
 	.spinner_0(spinner_p1),
 	.spinner_1(spinner_p2),
 	.spinner_speed(status[21:20]),
-	.team_tap_port1( status[33:32]==1 ),
-	.team_tap_port2( status[33:32]==2 ),
+	.spinner_ena_1( port1_device == PORT_SPINNER ),
+	.spinner_ena_2( port2_device == PORT_SPINNER ),
+	.team_tap_port1( port1_device == PORT_TEAMTAP ),
+	// Only five pads are wired, so a second tap falls back to player 5's pad.
+	.team_tap_port2( port2_device == PORT_TEAMTAP && port1_device != PORT_TEAMTAP ),
 	.lightgun_mode( lightgun_mode ),
 	.lightgun_crosshair( status[43:42] ),
 
@@ -783,7 +804,6 @@ jaguar #(.SYS_CLK_HZ(SYS_CLK_HZ)) jaguar_inst
 	.cd_ex( cd_inserted ),
 	.cd_latency_en( cd_latency_en ),
 	.b_override(override),
-	.maxc(max_compat),
 	.auto_eeprom(max_compat),
 	.addr_ch3(addr_ch3[23:0]),
 	.toc_addr(cd_toc_addr),
@@ -811,10 +831,11 @@ jaguar #(.SYS_CLK_HZ(SYS_CLK_HZ)) jaguar_inst
 
 	.ps2_mouse( ps2_mouse ) ,
 	.ps2_key( ps2_key ) ,
-	.keyboard_port1( status[84:83]==2 ) ,
+	.keyboard_port1( port1_device == PORT_KEYBOARD ) ,
+	.keyboard_port2( port2_device == PORT_KEYBOARD ) ,
 
-	.mouse_ena_1( status[6:5]==1 ) ,
-	.mouse_ena_2( status[6:5]==2 ) ,
+	.mouse_ena_1( port1_device == PORT_MOUSE ) ,
+	.mouse_ena_2( port2_device == PORT_MOUSE ) ,
 
 	.ddreq(1'b1 /*!status[54]*/),
 	.comlynx_tx( ser_data_out ) ,
@@ -844,21 +865,19 @@ jaguar #(.SYS_CLK_HZ(SYS_CLK_HZ)) jaguar_inst
 	.gamedrive_led          (gamedrive_led),
 	.gamedrive_reset_req    (gamedrive_reset_req),
 	.gamedrive_rom_we       (gamedrive_rom_we),
-	.gamedrive_rom_flat     (gamedrive_rom_flat)
+	.gamedrive_rom_flat     (gamedrive_rom_flat),
+	.gamedrive_serial_seed  (chip_seed),
+	.gamedrive_serial_valid (|chip_seed)
 
 );
 
 wire aud_ce;
 
 reg p1p2pause_active;
-reg old_ps2_stb = 0;
-reg [20:0] keyboard_joystick = 0;
-wire keyboard_joystick_en = status[83];
 wire numstick_en = status[85];
 wire swap_p1p2 = status[86];
 wire [31:0] joystick_p1 = swap_p1p2 ? joystick_1 : joystick_0;
 wire [31:0] joystick_p2 = swap_p1p2 ? joystick_0 : joystick_1;
-wire [31:0] joystick_p1_combined = joystick_p1 | (keyboard_joystick_en ? {11'd0, keyboard_joystick} : 32'd0);
 wire [15:0] analog_p1_l = swap_p1p2 ? analog_1_l : analog_0_l;
 wire [15:0] analog_p1_r = swap_p1p2 ? analog_1_r : analog_0_r;
 wire [15:0] analog_p2_l = swap_p1p2 ? analog_0_l : analog_1_l;
@@ -866,10 +885,10 @@ wire [15:0] analog_p2_l = swap_p1p2 ? analog_0_l : analog_1_l;
 wire  [8:0] spinner_p1 = swap_p1p2 ? spinner_1 : spinner_0;
 wire  [8:0] spinner_p2 = swap_p1p2 ? spinner_0 : spinner_1;
 wire [31:0] joystick_0_mux = {
-	joystick_p1_combined[31:21],
-	(numstick_en ? numstick_keypad : joystick_p1_combined[20:9]),
-	(joystick_p1_combined[8] | p1p2pause_active),
-	joystick_p1_combined[7:0]
+	joystick_p1[31:21],
+	(numstick_en ? numstick_keypad : joystick_p1[20:9]),
+	(joystick_p1[8] | p1p2pause_active),
+	joystick_p1[7:0]
 };
 
 always @(posedge clk_sys) begin
@@ -891,37 +910,6 @@ always @(posedge clk_sys) begin
   end
 
 
-end
-
-always @(posedge clk_sys) begin
-	old_ps2_stb <= ps2_key[10];
-
-	if(old_ps2_stb != ps2_key[10]) begin
-		case (ps2_key[8:0])
-			9'h16B: keyboard_joystick[1]  <= ps2_key[9]; // Left
-			9'h172: keyboard_joystick[2]  <= ps2_key[9]; // Down
-			9'h174: keyboard_joystick[0]  <= ps2_key[9]; // Right
-			9'h175: keyboard_joystick[3]  <= ps2_key[9]; // Up
-			9'h00D: keyboard_joystick[7]  <= ps2_key[9]; // Tab -> Option
-			9'h05A: keyboard_joystick[8]  <= ps2_key[9]; // Enter -> Pause
-			9'h01A: keyboard_joystick[4]  <= ps2_key[9]; // Z -> A
-			9'h022: keyboard_joystick[5]  <= ps2_key[9]; // X -> B
-			9'h021: keyboard_joystick[6]  <= ps2_key[9]; // C -> C
-			9'h069: keyboard_joystick[9]  <= ps2_key[9]; // Num 1
-			9'h072: keyboard_joystick[10] <= ps2_key[9]; // Num 2
-			9'h07A: keyboard_joystick[11] <= ps2_key[9]; // Num 3
-			9'h06B: keyboard_joystick[12] <= ps2_key[9]; // Num 4
-			9'h073: keyboard_joystick[13] <= ps2_key[9]; // Num 5
-			9'h074: keyboard_joystick[14] <= ps2_key[9]; // Num 6
-			9'h06C: keyboard_joystick[15] <= ps2_key[9]; // Num 7
-			9'h075: keyboard_joystick[16] <= ps2_key[9]; // Num 8
-			9'h07D: keyboard_joystick[17] <= ps2_key[9]; // Num 9
-			9'h070: keyboard_joystick[18] <= ps2_key[9]; // Num 0
-			9'h07C: keyboard_joystick[19] <= ps2_key[9]; // Num *
-			9'h079: keyboard_joystick[20] <= ps2_key[9]; // Num +
-			default: ;
-		endcase
-	end
 end
 
 assign CLK_VIDEO = clk_sys;

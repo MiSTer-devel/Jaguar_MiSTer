@@ -23,6 +23,13 @@
 	.equ    SCRATCH,        0x400       | GDH_SCRATCH
 	.equ    BUF0,           0x800       | GDH_SECBUF0
 	.equ    G,              0xF16C00    | GDH_BIOSRAM: state block G
+	.equ    EXT,            0xF16040    | GDH_EXT: extension ROM, its jump table
+	.equ    EXT_FREAD,      EXT + 16
+	.equ    EXT_WAIT,       EXT + 20
+	.equ    IRQ,            GDH_IRQ - HW_BASE
+	.equ    SERIAL_IDX,     GDH_SERIAL_IDX - HW_BASE
+	.equ    SERIAL_DATA,    GDH_SERIAL_DATA - HW_BASE
+	.equ    BUF1,           0xA00       | GDH_SECBUF1
 
 | Busy-wait bounds, in poll loops of about 4 us.
 	.equ    SD_TIMEOUT,     0x60000
@@ -128,7 +135,19 @@
 	.equ    N_CUR,          N_DROP + 1              | NETIN slot being served
 	.equ    N_CLEN,         N_CUR + 2
 	.equ    N_NLEN,         N_CLEN + 2
-	.equ    G_SIZE,         N_NLEN + 2
+
+| GPU read state, shared with the GPU handler (gpuread.s: GS = $F16E00).
+	.equ    GS,             0x200
+	.equ    GS_LEFT,        GS          | sectors still to copy, the one in flight included
+	.equ    GS_DST,         GS + 4      | where the next one goes (FAsyncPos)
+	.equ    GS_LAST,        GS + 8      | bytes copied from the last sector, a multiple of 4
+	.equ    GS_BUF,         GS + 12     | buffer of the sector in flight: 0 or 0x200
+	.equ    GS_ACTIVE,      GS + 16
+	.equ    GS_HANDLER,     GS + 20     | GD_InitGPURead has run
+	.if N_NLEN + 2 > GS
+	.error "state block G runs into the GPU read state"
+	.endif
+	.equ    G_SIZE,         GS + 24
 	.if G_SIZE > 1024
 	.error "state block G does not fit the BIOS RAM"
 	.endif

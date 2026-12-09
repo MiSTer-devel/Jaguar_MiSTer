@@ -11,8 +11,6 @@
 
 netin_sfn:
 	.ascii  "NETIN   TXT"
-cart_sn:
-	.ascii  "MiSTer GameDrive"
 	.even
 
 | --- NETIN line queue --------------------------------------------------------
@@ -79,6 +77,7 @@ rx_byte:
 | Runs before every call: drains the UART and remounts after a media
 | change, closing every handle. May clobber anything but a4-a6.
 enter:
+	jsr     EXT_WAIT                | (a GPU read running finishes first)
 	moveq   #GDH_UART_RX_OVER,%d0
 	and.w   UART_STAT(%a4),%d0
 	jbeq    1f
@@ -188,12 +187,18 @@ fill:
 
 | --- Calls -------------------------------------------------------------------
 
-| GetCartSerial: a0 = 16-byte buffer.
+| GetCartSerial: a0 = 16-byte buffer (any alignment), from the window's eight serial words.
 h_cartsn:
-	lea     cart_sn(%pc),%a1
-	moveq   #15,%d0
-1:      move.b  (%a1)+,(%a0)+
-	dbra    %d0,1b
+	moveq   #0,%d1
+1:      move.w  %d1,SERIAL_IDX(%a4)
+	move.w  SERIAL_DATA(%a4),%d0
+	ror.w   #8,%d0
+	move.b  %d0,(%a0)+
+	ror.w   #8,%d0
+	move.b  %d0,(%a0)+
+	addq.w  #1,%d1
+	cmp.w   #8,%d1
+	jbne    1b
 	bra.w   ok
 
 | GetCardSerial: a0 = 16-byte buffer, filled from the FAT volume ID.
@@ -435,11 +440,13 @@ h_fseek:
 	rts
 
 | FRead: d0 = flags << 16 | handle, a0 = buffer, d1 = size.
+xfread: jmp     EXT_FREAD
+
 h_fread:
 	move.l  %d0,%d2
 	swap    %d2
 	tst.w   %d2
-	bne.w   fail                    | GPU transfers
+	bne.w   xfread                  | GPU transfers
 	movea.l %a0,%a6
 	move.l  %d1,%d3
 	jbsr    fh

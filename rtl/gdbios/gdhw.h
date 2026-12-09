@@ -1,7 +1,8 @@
 // MiSTer GameDrive hardware seen by our BIOS blob, in the $F16000 window.
 //
 //   $F16000-$F1600F  install handshake (SPI status/data, unchanged)
-//   $F16010-$F16033  control registers, word access only
+//   $F16010-$F16037  control registers, word access only
+//   $F16040-$F163FF  BIOS extension ROM
 //   $F16400-$F167FF  scratch RAM, byte/word/long
 //   $F16800-$F169FF  sector buffer 0
 //   $F16A00-$F16BFF  sector buffer 1
@@ -25,6 +26,7 @@
 #define GDH_SD_CMD      GDH_REG16(0xF1601C)
 #define GDH_SD_READ        0x0001   // image sector -> buffer
 #define GDH_SD_WRITE       0x0002   // buffer -> image sector
+#define GDH_SD_READ_NEXT   0x0004   // sector LBA + 1 -> buffer, the LBA moving on
 #define GDH_SD_BUF1        0x0100   // use buffer 1 instead of 0
 #define GDH_SD_CLR_CHANGED 0x8000   // clear GDH_SD_CHANGED
 
@@ -71,6 +73,19 @@
 // Single window: write the window number (0-5), then its bank (0-15).
 #define GDH_PAGE_SEL    GDH_REG16(0xF16030)
 #define GDH_PAGE_BANK   GDH_REG16(0xF16032)
+
+// Sector interrupt to Jerry's external interrupt (GPU reads). Write: bit 0 enables it, and
+// any write clears a pending one. Read: bit 0 enabled, bit 1 pending.
+#define GDH_IRQ         GDH_REG16(0xF16034)
+#define GDH_IRQ_EN         0x0001
+#define GDH_IRQ_PEND       0x0002
+
+// Cart serial, 16 bytes made from the FPGA's chip ID: write a word number (0-7), read that word.
+#define GDH_SERIAL_IDX  GDH_REG16(0xF16036)
+#define GDH_SERIAL_DATA GDH_REG16(0xF16038)
+
+// BIOS extension ROM, code linked here, reached from the blob.
+#define GDH_EXT         ((volatile unsigned short *)0xF16040)
 
 #define GDH_SCRATCH     ((volatile unsigned char *)0xF16400)
 #define GDH_SCRATCH_SIZE 1024
