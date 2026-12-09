@@ -220,6 +220,8 @@ wire        gamedrive_img_mounted;
 wire        gamedrive_uart_txd;
 wire        gamedrive_led;
 wire        gamedrive_reset_req;
+wire        gamedrive_rom_we;
+wire        gamedrive_rom_flat;
 
 wire        sd_rd;
 wire        sd_wr;
@@ -840,7 +842,9 @@ jaguar #(.SYS_CLK_HZ(SYS_CLK_HZ)) jaguar_inst
 	.gamedrive_uart_txd     (gamedrive_uart_txd),
 	.gamedrive_uart_rxd     (UART_RXD),
 	.gamedrive_led          (gamedrive_led),
-	.gamedrive_reset_req    (gamedrive_reset_req)
+	.gamedrive_reset_req    (gamedrive_reset_req),
+	.gamedrive_rom_we       (gamedrive_rom_we),
+	.gamedrive_rom_flat     (gamedrive_rom_flat)
 
 );
 
@@ -1472,12 +1476,63 @@ spram_byte_32x15 fastcache1
 `endif
 wire [31:0] cart_qs = memtrack_rdo1 ? 32'h00550055 : memtrack_ram ? memtrack_fastcache_q : (!os_rd_trig && !override && memtrack && !memtrack_ram) ? {cart_qsc[31:24],cart_qsc[23:16],cart_qsc[15:8],cart_qsc[7:0]} : cart_qsc;
 wire [31:0] cart_qsc;
-wire [23:1] cart_ch2_addr = (loader_en) ? loader_addr[23:1] | (os_index ? 23'h7F0000 : cdos_index ? 23'h7C0000 : nvme_index ? 23'h7E0000 : 23'h000000) : {1'b0,abus_out[22:20] & cart_mask[22:20],abus_out[19:2],memtrack_wr ? abus_out[1] : 1'b0} | (os_rd_trig ? 23'h7F0000 : override ? 23'h7C0000 : memtrack ? 23'h7E0000 : 23'h000000);
-wire        cart_ch2_addr_ext = (loader_en) ? (os_index | cdos_index | nvme_index) : (os_rd_trig | override | memtrack);
-wire [15:0] cart_ch2_din = (loader_en) ? loader_data_bs : dram_d[15:0];
-wire        cart_ch2_req = (loader_en) ? loader_wr & (cart_index || os_index || cdos_index || nvme_index) : os_rd_trig | cart_rd_trig;
-wire        cart_ch2_rnw = (loader_en) ? !loader_wr & (cart_index || os_index || cdos_index || nvme_index) : !memtrack_wrram;
-wire  [1:0] cart_ch2_be = (loader_en) ? 2'b11 : abus_out[1] ? ch1_be[1:0] : ch1_be[3:2];
+
+// GameDrive cart writes, allowed by GD_ROMWriteEnable. Each 16-bit half of a cart
+// write becomes one SDRAM write, issued once the controller has taken the last one.
+wire gd_cart_wr = gamedrive_rom_we && !memtrack && !override && !cart_ce_n && ram_write_req &&
+	abus_out[23] && (abus_out[22:20] < 3'd6);
+reg  old_gd_cart_wr;
+wire gd_cart_wr_trig = gd_cart_wr && (!old_gd_cart_wr || abus_out != old_abus_out);
+
+reg  [22:2] gd_wr_addr;
+reg  [31:0] gd_wr_data;     // even word, odd word
+reg   [3:0] gd_wr_be;
+reg   [1:0] gd_wr_pend = 2'b00;  // even word, odd word still to write
+reg         gd_wr_sent = 1'b0;   // a word is queued in the controller, maybe not taken yet
+reg         gd_wr_sent_odd;
+wire        sdram_ch2_busy;
+wire        cart_rd_any = cart_rd_trig || os_rd_trig;
+wire        gd_wr_odd = !gd_wr_pend[1];
+wire        gd_wr_go = |gd_wr_pend && !gd_wr_sent && !sdram_ch2_busy && !cart_rd_any && !loader_en;
+wire [15:0] gd_wr_word = gd_wr_odd ? gd_wr_data[15:0] : gd_wr_data[31:16];
+wire  [1:0] gd_wr_word_be = gd_wr_odd ? gd_wr_be[1:0] : gd_wr_be[3:2];
+
+always @(posedge clk_sys) begin
+	old_gd_cart_wr <= gd_cart_wr;
+	if (!xresetl) begin
+		gd_wr_pend <= 2'b00;
+		gd_wr_sent <= 1'b0;
+	end else if (gd_cart_wr_trig) begin
+		gd_wr_addr <= abus_out[22:2];
+		// A 16-bit write carries its word on D15-0 whichever half it targets.
+		gd_wr_data <= (|ch1_be[3:2] && |ch1_be[1:0]) ? dram_d[31:0] : {dram_d[15:0], dram_d[15:0]};
+		gd_wr_be   <= ch1_be[3:0];
+		gd_wr_pend <= {|ch1_be[3:2], |ch1_be[1:0]};
+		gd_wr_sent <= 1'b0;
+	end else if (gd_wr_go) begin
+		gd_wr_pend <= gd_wr_odd ? 2'b00 : {1'b0, gd_wr_pend[0]};
+		gd_wr_sent <= 1'b1;
+		gd_wr_sent_odd <= gd_wr_odd;
+	end else if (gd_wr_sent) begin
+		// A read replaces a word the controller has not taken yet, so send that word again.
+		if (cart_rd_any && sdram_ch2_busy)
+			gd_wr_pend <= gd_wr_pend | (gd_wr_sent_odd ? 2'b01 : 2'b10);
+		if (!sdram_ch2_busy || cart_rd_any)
+			gd_wr_sent <= 1'b0;
+	end
+end
+
+// Small ROMs mirror until a game pages or writes the GameDrive's 16 MB, which has no mirrors.
+wire  [2:0] cart_page_mask = gamedrive_rom_flat ? 3'h7 : cart_mask[22:20];
+
+wire [23:1] cart_ch2_addr = (loader_en) ? loader_addr[23:1] | (os_index ? 23'h7F0000 : cdos_index ? 23'h7C0000 : nvme_index ? 23'h7E0000 : 23'h000000) :
+	gd_wr_go ? {1'b0, gd_wr_addr[22:20] & cart_page_mask, gd_wr_addr[19:2], gd_wr_odd} :
+	{1'b0,abus_out[22:20] & cart_page_mask,abus_out[19:2],memtrack_wr ? abus_out[1] : 1'b0} | (os_rd_trig ? 23'h7F0000 : override ? 23'h7C0000 : memtrack ? 23'h7E0000 : 23'h000000);
+wire        cart_ch2_addr_ext = (loader_en) ? (os_index | cdos_index | nvme_index) : gd_wr_go ? 1'b0 : (os_rd_trig | override | memtrack);
+wire [15:0] cart_ch2_din = (loader_en) ? loader_data_bs : gd_wr_go ? gd_wr_word : dram_d[15:0];
+wire        cart_ch2_req = (loader_en) ? loader_wr & (cart_index || os_index || cdos_index || nvme_index) : cart_rd_any | gd_wr_go;
+wire        cart_ch2_rnw = (loader_en) ? !loader_wr & (cart_index || os_index || cdos_index || nvme_index) : !(memtrack_wrram || gd_wr_go);
+wire  [1:0] cart_ch2_be = (loader_en) ? 2'b11 : gd_wr_go ? gd_wr_word_be : abus_out[1] ? ch1_be[1:0] : ch1_be[3:2];
 wire        sdram_ch2_ready;
 sdram sdram
 (
@@ -1520,6 +1575,7 @@ sdram sdram
 	.ch2_rnw            (cart_ch2_rnw),     // 1 - read, 0 - write
 	.ch2_be             (cart_ch2_be), // could probably simplyfiy. code always writes 16 bits so if writing always 2'b11
 	.ch2_ready          (sdram_ch2_ready),
+	.ch2_busy           (sdram_ch2_busy),
 
 	.ch3_addr           (addr_ch3),
 	.ch3_dout           (),

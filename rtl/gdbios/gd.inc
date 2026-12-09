@@ -13,12 +13,16 @@
 	.equ    SD_LBA_LO,      GDH_SD_LBA_LO - HW_BASE
 	.equ    SD_CMD,         GDH_SD_CMD - HW_BASE
 	.equ    SD_STAT,        GDH_SD_STAT - HW_BASE
+	.equ    PAGES,          GDH_PAGES_HI - HW_BASE
+	.equ    ROM_CTL,        GDH_ROM_CTL - HW_BASE
+	.equ    PAGE_SEL,       GDH_PAGE_SEL - HW_BASE
 	.equ    UART_DATA,      GDH_UART_DATA - HW_BASE
 	.equ    UART_STAT,      GDH_UART_STAT - HW_BASE
 	.equ    LED,            GDH_LED - HW_BASE
 	.equ    RESET,          GDH_RESET - HW_BASE
 	.equ    SCRATCH,        0x400       | GDH_SCRATCH
 	.equ    BUF0,           0x800       | GDH_SECBUF0
+	.equ    G,              0xF16C00    | GDH_BIOSRAM: state block G
 
 | Busy-wait bounds, in poll loops of about 4 us.
 	.equ    SD_TIMEOUT,     0x60000
@@ -56,7 +60,7 @@
 	.equ    AM_DIR,         0x10
 	.equ    AM_ARC,         0x20
 
-	.equ    NFILE,          4
+	.equ    NFILE,          5           | the GameDrive takes five
 	.equ    NDIR,           2
 
 | Open file.
@@ -87,7 +91,11 @@
 	.equ    DIRS,           FILES + NFILE * F_SIZE
 	.equ    C0,             DIRS + NDIR * D_SIZE    | data and directory sectors
 	.equ    C1,             C0 + 8                  | FAT sectors
-	.equ    L_FSI,          C1 + 8                  | FSInfo free count dropped
+	.equ    NRUN,           8
+	.equ    RUN_MIN,        16                      | seeks this many clusters in walk without a record
+	.equ    RUNS,           C1 + 8                  | chains known contiguous: first cluster, clusters
+	.equ    RUN_NEXT,       RUNS + NRUN * 8         | slot the next new chain takes
+	.equ    L_FSI,          RUN_NEXT + 2            | FSInfo free count dropped
 	.equ    V_FATBASE,      L_FSI + 2
 	.equ    V_FATSZ,        V_FATBASE + 4
 	.equ    V_DIRBASE,      V_FATSZ + 4             | FAT16 root sector, FAT32 root cluster
@@ -121,3 +129,6 @@
 	.equ    N_CLEN,         N_CUR + 2
 	.equ    N_NLEN,         N_CLEN + 2
 	.equ    G_SIZE,         N_NLEN + 2
+	.if G_SIZE > 1024
+	.error "state block G does not fit the BIOS RAM"
+	.endif

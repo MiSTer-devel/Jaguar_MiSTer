@@ -145,6 +145,8 @@ module jaguar #(
 	input               gamedrive_uart_rxd,
 	output              gamedrive_led,
 	output              gamedrive_reset_req,
+	output              gamedrive_rom_we,
+	output              gamedrive_rom_flat,
 
 	input               active_video,
 	input               ntsc
@@ -584,6 +586,8 @@ wire        gamedrive_rd = e_dbus_oe;
 wire        gamedrive_wr = e_dbus_we;
 wire        gamedrive_oe;
 wire [15:0] gamedrive_rdata;
+wire [23:0] gamedrive_rom_pages;
+wire [23:0] b_addr_ch3;
 
 
 gamedrive #(.CLK_HZ(SYS_CLK_HZ)) gamedrive_inst
@@ -616,8 +620,15 @@ gamedrive #(.CLK_HZ(SYS_CLK_HZ)) gamedrive_inst
 	.uart_rxd     (gamedrive_uart_rxd),
 
 	.led          (gamedrive_led),
-	.reset_req    (gamedrive_reset_req)
+	.reset_req    (gamedrive_reset_req),
+
+	.rom_pages    (gamedrive_rom_pages),
+	.rom_we       (gamedrive_rom_we),
+	.rom_flat     (gamedrive_rom_flat)
 );
+
+// The GameDrive owns the cart page map while it is enabled.
+assign addr_ch3 = gamedrive_enable ? gamedrive_rom_pages : b_addr_ch3;
 
 // The external data bus (ED) is driven when RW is high and XEXPL is low.
 wire [7:0] e_dbus_7_0 =
@@ -1563,7 +1574,7 @@ _butch butch_inst
 	.eeprom_dout     (b_ee_din),
 	.eeprom_din      (b_ee_dout),
 	.maxc            (maxc),
-	.addr_ch3        (addr_ch3[23:0]),
+	.addr_ch3        (b_addr_ch3),
 	.dohacks         (dohacks),
 	.hackbus         (hackbus),
 	.hackbus1        (hackbus1),

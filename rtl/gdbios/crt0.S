@@ -15,9 +15,12 @@ _start:
 	bra.w   init                    | 1  Init
 	bra.w   fail                    | 2  InitGPURead
 	bra.w   version                 | 3  BIOSVersion
-	bra.w   done                    | 4  ROMWriteEnable
-	bra.w   fail                    | 5  ROMSetPage
-	bra.w   fail                    | 6  ROMSetPages
+	moveq   #ROM_CTL - 2,%d1        | 4  ROMWriteEnable
+	bra.s   romw
+	moveq   #PAGE_SEL,%d1           | 5  ROMSetPage
+	bra.s   romw
+	moveq   #PAGES,%d1              | 6  ROMSetPages
+	bra.s   romw
 	bsr.w   dispatch                | 7  GetCartSerial
 	bsr.w   dispatch                | 8  GetCardSerial
 	bsr.w   dispatch                | 9  CardIn
@@ -40,6 +43,12 @@ _start:
 	bsr.w   dispatch                | 26 DebugString
 table_end:
 
+| ROM paging calls pass d0 on as one long write to the register at d1.
+romw:
+	movea.l #HW_BASE,%a1
+	move.l  %d0,0(%a1,%d1.w)
+	rts
+
 | Handler offsets, one per table entry from 7 on.
 handlers:
 	.word   h_cartsn - handlers, h_cardsn - handlers, h_cardin - handlers
@@ -59,10 +68,10 @@ version:
 	move.w  _start(%pc),%d0
 	rts
 
-| Init: the install buffer past the downloaded bytes is our state, so clear
-| it, then dispatch to "ok" so the first enter mounts the image.
+| Init: clears our state in the GameDrive's BIOS RAM, then dispatches to
+| "ok" so the first enter mounts the image.
 init:
-	lea     G(%pc),%a0
+	lea     G,%a0
 	move.w  #G_SIZE / 2 - 1,%d0
 1:      clr.w   (%a0)+
 	dbra    %d0,1b
@@ -81,8 +90,8 @@ dispatch:
 	lea     handlers(%pc),%a6
 	adda.w  0(%a6,%d2.w),%a6
 2:      movem.l %d0-%d1/%a0-%a1,-(%sp)
-	lea     G(%pc),%a5
 	movea.l #HW_BASE,%a4
+	lea     G - HW_BASE(%a4),%a5
 	bsr.w   enter
 	movem.l (%sp)+,%d0-%d1/%a0-%a1
 	jsr     (%a6)

@@ -337,8 +337,14 @@ fat_get:
 8:      moveq   #1,%d0
 	rts
 
-| Sets the FAT entry of cluster d0 to d1. Clobbers d0/d1/a0/a1.
+| Sets the FAT entry of cluster d0 to d1, forgetting RUNS since chains can
+| change. Clobbers d0/d1/a0/a1.
 fat_put:
+	lea     RUNS(%a5),%a0
+	lea     RUN_NEXT(%a5),%a1
+1:      clr.l   (%a0)+
+	cmpa.l  %a1,%a0
+	jbcs    1b
 	move.l  %d1,-(%sp)
 	jbsr    fat_ptr
 	movem.l (%sp)+,%d0
@@ -862,8 +868,9 @@ sync:
 	st      C0+C_DIRTY(%a5)
 	jbra    flush_all
 
-| Moves file a3 to offset d0, walking the chain from the start. Past the
-| end a writable file grows. Clobbers d0-d3/a0/a1.
+| Moves file a3 to offset d0. Past the end a writable file grows. The chain
+| is walked only past the part RUNS already knows to be contiguous, and that
+| part grows as the walk goes. Clobbers d0-d3/a0/a1.
 seek:
 	move.l  %d0,%d3
 	moveq   #FA_WRITE,%d2
@@ -875,15 +882,55 @@ seek:
 1:      clr.l   F_CLUST(%a3)
 	clr.l   F_FPTR(%a3)
 	btst    #6,F_FL(%a3)            | FL_VIRT
-	jbeq    2f
+	jbeq    10f
 	move.l  %d3,F_FPTR(%a3)
 	jbra    ret0
+10:     movem.l %d4-%d5/%a2,-(%sp)
+	moveq   #0,%d4                  | not growing a run
+	move.l  F_SCLUST(%a3),%d0
+	jbeq    2f
+	move.l  %d3,%d5
+	jbeq    2f
+	moveq   #9,%d1
+	add.b   V_CSH(%a5),%d1          | log2 cluster bytes
+	subq.l  #1,%d5
+	lsr.l   %d1,%d5                 | index of the cluster holding byte d3 - 1
+	cmp.l   #RUN_MIN,%d5
+	jbcs    2f                      | a short walk: not worth a record
+	jbsr    run_find
+	movea.l %a1,%a2
+	moveq   #9,%d1
+	add.b   V_CSH(%a5),%d1
+	move.l  %d5,%d0
+	move.l  4(%a2),%d5
+	cmp.l   %d5,%d0
+	jbcc    5f
+	add.l   F_SCLUST(%a3),%d0       | inside the run
+	move.l  %d0,F_CLUST(%a3)
+	move.l  %d3,F_FPTR(%a3)
+	jbra    2f
+5:      move.l  %d5,%d0                 | from the run's last cluster on
+	subq.l  #1,%d0
+	add.l   F_SCLUST(%a3),%d0
+	move.l  %d0,F_CLUST(%a3)
+	lsl.l   %d1,%d5
+	move.l  %d5,F_FPTR(%a3)
+	moveq   #1,%d4
 2:      move.l  F_FPTR(%a3),%d0
 	cmp.l   %d3,%d0
 	jbcc    3f
+	move.l  F_CLUST(%a3),%d5
 	jbsr    step
 	jbne    9f
-	move.l  %d3,%d0
+	tst.b   %d4
+	jbeq    6f
+	addq.l  #1,%d5
+	cmp.l   F_CLUST(%a3),%d5
+	sne     %d4                     | (a break ends the run)
+	addq.b  #1,%d4                  | 1 while contiguous
+	jbeq    6f
+	addq.l  #1,4(%a2)
+6:      move.l  %d3,%d0
 	sub.l   F_FPTR(%a3),%d0
 	move.l  V_BMASK(%a5),%d1
 	addq.l  #1,%d1
@@ -892,8 +939,30 @@ seek:
 	move.l  %d1,%d0
 4:      add.l   %d0,F_FPTR(%a3)
 	jbra    2b
-3:      cmp.l   F_FSIZE(%a3),%d0
+3:      movem.l (%sp)+,%d4-%d5/%a2
+	cmp.l   F_FSIZE(%a3),%d0
 	jbls    ret0
 	move.l  %d0,F_FSIZE(%a3)
 	jbra    sync
+9:      movem.l (%sp)+,%d4-%d5/%a2
+	rts
+
+| a1 = the RUNS record of the chain starting at cluster d0, a new one of
+| length 1 if it has none. Clobbers d1.
+run_find:
+	lea     RUNS(%a5),%a1
+	moveq   #NRUN - 1,%d1
+1:      cmp.l   (%a1),%d0
+	jbeq    9f
+	addq.l  #8,%a1
+	dbra    %d1,1b
+	moveq   #NRUN - 1,%d1
+	and.b   RUN_NEXT(%a5),%d1
+	addq.b  #1,RUN_NEXT(%a5)
+	lsl.w   #3,%d1
+	lea     RUNS(%a5),%a1
+	adda.w  %d1,%a1
+	move.l  %d0,(%a1)
+	moveq   #1,%d1
+	move.l  %d1,4(%a1)
 9:      rts

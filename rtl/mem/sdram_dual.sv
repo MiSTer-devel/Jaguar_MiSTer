@@ -76,6 +76,7 @@ module sdram
 	input             ch2_rnw,     // 1 - read, 0 - write
 	input      [1:0]  ch2_be,      // Byte enable (bits) for writes.
 	output reg        ch2_ready,
+	output reg        ch2_busy = 0, // a request is latched and not yet taken
 
 	input      [23:0] ch3_addr,    // 24 bit address for 8bit mode. addr[0] = 0 for 16bit mode for correct operations.
 	output reg [31:0] ch3_dout,    // data output to cpu
@@ -161,6 +162,7 @@ always @(posedge clk) begin
 	reg [23:1] ch2_add;
 	reg        ch2_add_ext;
 	reg        ch2_wr;
+	reg  [1:0] ch2_be_l;
 
 	reg [31:0] ch3_data;
 	reg [22:1] ch3_add;
@@ -201,10 +203,12 @@ always @(posedge clk) begin
 
 	if (ch2_req) begin
 		ch2_rq      <= 1;
+		ch2_busy    <= 1;
 		ch2_data    <= ch2_din;
 		ch2_add     <= ch2_addr;
 		ch2_add_ext <= ch2_addr_ext;
 		ch2_wr      <= !ch2_rnw;
+		ch2_be_l    <= ch2_be;
 		ch2_ready   <= 0;
 		ch_temp     <= ch_tmp;
 	end
@@ -368,9 +372,11 @@ always @(posedge clk) begin
 				{cas_addr[12:9],SDRAM_BA,SDRAM_A,cas_addr[8:0]} <= {2'b00, 1'b1, ch2_add_ext, 1'b1, ch_temp, ch2_add[19:10], ch2_add[9:1]}; // auto precharge
 				saved_data <= {ch2_data,ch2_data,ch2_data,ch2_data};
 				saved_wr   <= ch2_wr;
-				saved_mask[3:2] <= ~ch2_be[1:0]; // first write uses [3:2]
+				saved_mask[3:2] <= ~ch2_be_l; // first write uses [3:2]
 				ch         <= 1;
-				ch2_rq     <= 0;
+				// A request arriving on this edge stays queued.
+				ch2_rq     <= ch2_req;
+				ch2_busy   <= ch2_req;
 				command    <= CMD_ACTIVE;
 				state      <= STATE_WAIT;
 				ch2_ready  <= 0;

@@ -3,11 +3,6 @@
 
 #include "gd.inc"
 
-	.bss
-	.globl  G
-	.even
-G:      .skip   G_SIZE
-
 	.text
 	.globl  enter
 	.globl  h_cartsn, h_cardsn, h_cardin, h_fopen, h_fclose, h_fseek

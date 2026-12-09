@@ -3,9 +3,10 @@
 // GD_Install downloads our BIOS blob through the SPI handshake at $F16002-$F16005.
 // The blob then does its own FAT work through the registers and RAM below.
 //
-//   $F16010-$F1602F  control registers (word access)
+//   $F16010-$F16033  control registers (word access)
 //   $F16400-$F167FF  scratch RAM
 //   $F16800-$F16BFF  two 512-byte sector buffers, filled and drained by hps_io
+//   $F16C00-$F16FFF  RAM for the BIOS's own state
 //
 // Sector words arrive little-endian from the HPS, so bytes are swapped to keep
 // sector byte 0 at the even (upper) address for the 68000.
@@ -43,7 +44,11 @@ module gamedrive #(
 	input  wire        uart_rxd,
 
 	output reg         led,
-	output wire        reset_req
+	output wire        reset_req,
+
+	output reg  [23:0] rom_pages = 24'h543210,  // cart bank per 1 MB window $800000-$DFFFFF, a nibble each
+	output reg         rom_we = 1'b0,           // console writes reach the cart image
+	output reg         rom_flat = 1'b0          // paging or writes used since reset: no small-ROM mirrors
 );
 
 	`include "rtl/gdbios/gdbios_size.vh"
@@ -65,7 +70,7 @@ module gamedrive #(
 	// in_range = addr_cmd | addr_data | addr_data8;
 
 	wire [11:0] reg_off = {addr[11:1], 1'b0};
-	wire        win_sel = (addr[11:10] == 2'b01) | (addr[11:10] == 2'b10);
+	wire        win_sel = (addr[11:10] != 2'b00);
 
 	assign oe = cs & enable & rd;
 
@@ -106,7 +111,7 @@ module gamedrive #(
 			case (idx)
 				4'd0: xfer_response = 16'h0000;                 // probe discard
 				4'd1: xfer_response = 16'h0000;                 // probe param
-				4'd2: xfer_response = 16'h0115;                 // version hi
+				4'd2: xfer_response = 16'h0113;                 // firmware 1.13
 				4'd3: xfer_response = 16'h0000;                 // version lo
 				4'd4: xfer_response = 16'h0000;                 // setup discard
 				4'd5: xfer_response = 16'h0000;                 // setup discard
@@ -127,15 +132,15 @@ module gamedrive #(
 	wire ram_wr = enable & cs & wr & win_sel & (|be) & ~ram_wr_done;
 
 	// ---------------------------------------------------------------------------------------------
-	// Scratch RAM and sector buffers, one block RAM per byte lane.
+	// Scratch RAM, sector buffers and BIOS RAM, one block RAM per byte lane.
 
-	wire  [9:0] ram_addr_a = {addr[11], addr[9:1]};
+	wire [10:0] ram_addr_a = {addr[11:10], addr[9:1]};
 	reg         sd_buf;
-	wire  [9:0] ram_addr_b = {1'b1, sd_buf, sd_buff_addr};
+	wire [10:0] ram_addr_b = {2'b10, sd_buf, sd_buff_addr};
 	wire        ram_wr_b   = sd_ack & sd_buff_wr;
 	wire  [7:0] ram_hi_a, ram_lo_a, ram_hi_b, ram_lo_b;
 
-	dpram #(.addr_width(10), .data_width(8)) ram_hi (
+	dpram #(.addr_width(11), .data_width(8)) ram_hi (
 		.clock     (clk),
 
 		.address_a (ram_addr_a),
@@ -149,7 +154,7 @@ module gamedrive #(
 		.q_b       (ram_hi_b)
 	);
 
-	dpram #(.addr_width(10), .data_width(8)) ram_lo (
+	dpram #(.addr_width(11), .data_width(8)) ram_lo (
 		.clock     (clk),
 
 		.address_a (ram_addr_a),
@@ -173,7 +178,7 @@ module gamedrive #(
 	reg        sd_busy = 1'b0, sd_error = 1'b0, sd_acked = 1'b0;
 	reg [15:0] lba_hi = 16'd0;
 
-	wire sd_cmd_wr = reg_wr & (reg_off == 12'h014);
+	wire sd_cmd_wr = reg_wr & (reg_off == 12'h01C);
 
 	always @(posedge clk) begin
 		if (img_mounted) begin
@@ -353,6 +358,42 @@ module gamedrive #(
 	wire [15:0] uart_stat = {12'd0, rx_over, rx_avail, ~tx_busy & (tx_count == 0), tx_full};
 
 	// ---------------------------------------------------------------------------------------------
+	// ROM paging and write enable. Each page map word applies as written, so software that
+	// banks without our BIOS can change windows 4 and 5 alone.
+
+	reg  [2:0] page_sel;
+
+	always @(posedge clk) begin
+		if (!rst_n || ~enable) begin
+			rom_pages <= 24'h543210;
+			rom_we    <= 1'b0;
+			rom_flat  <= 1'b0;
+			page_sel  <= 3'd7;
+		end else if (reg_wr) begin
+			case (reg_off)
+				12'h014: begin
+					rom_pages[23:16] <= wdata[7:0];
+					rom_flat         <= 1'b1;
+				end
+				12'h016: begin
+					rom_pages[15:0] <= wdata;
+					rom_flat        <= 1'b1;
+				end
+				12'h02E: begin
+					rom_we <= wdata[0];
+					if (wdata[0]) rom_flat <= 1'b1;
+				end
+				12'h030: page_sel <= (wdata > 16'd5) ? 3'd7 : wdata[2:0];
+				12'h032: if (page_sel < 3'd6) begin
+					rom_pages[{page_sel, 2'b00} +: 4] <= wdata[3:0];
+					rom_flat <= 1'b1;
+				end
+				default: ;
+			endcase
+		end
+	end
+
+	// ---------------------------------------------------------------------------------------------
 	// Console reset request, held long enough for the reset chain to see it.
 
 	reg [15:0] reset_cnt = 16'd0;
@@ -384,13 +425,16 @@ module gamedrive #(
 			case (reg_off)
 				12'h010: rdata_r <= lba_hi;
 				12'h012: rdata_r <= sd_lba[15:0];
-				12'h014: rdata_r <= sd_stat;
+				12'h014: rdata_r <= {8'd0, rom_pages[23:16]};
+				12'h016: rdata_r <= rom_pages[15:0];
 				12'h018: rdata_r <= size_sectors[31:16];
 				12'h01A: rdata_r <= size_sectors[15:0];
+				12'h01C: rdata_r <= sd_stat;
 				12'h020: rdata_r <= {rx_avail, 7'd0, rx_avail ? rx_q : 8'h00};
 				12'h022: rdata_r <= uart_stat;
 				12'h028: rdata_r <= 16'h4D47;
-				12'h02A: rdata_r <= 16'h0001;
+				12'h02A: rdata_r <= 16'h0002;
+				12'h02E: rdata_r <= {15'd0, rom_we};
 				default: ;
 			endcase
 		end
