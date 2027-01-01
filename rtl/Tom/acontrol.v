@@ -565,7 +565,12 @@ assign shftt[5:0] = dstxp[5:0] - srcxp[5:0];
 wire [2:0] pixsizet = (&pixsize[2:1]) ? (pixsize[2:0] & 3'b101) : pixsize[2:0]; //[7:6] are the same as [5:4] 
 wire [5:0] shftv_ = shftt[5:0] << pixsizet[2:0];
 assign shftv[5:2] = shftv_[5:2];
-assign shftv[1] = shftv_[1] & ~pixsize[1];  // Check this. This looks like a bug; should have pixsize_0_obuf as input s on line 492
+assign shftv[1] = shftt[1] & ~(|pixsize[2:1]);  // Check this. This looks like a bug; should have pixsize_0_obuf as input s on line 492
+// Appears to be a bug in the netlists. Original mx6 would yield shftv_[1]. MX2G should be using pixsize[0], not pixsize[1], which would also match
+//** Shftv1	:= MX6 (shftv[1], shftt[1], shftt[0], zero, 
+//**			zero, zero, zero, pixsize[0..2]);
+//Shftv1		:= MX2G (shftv[1], shftt[1], shftt[0], pixsize[1],
+//			shftv1t);
 assign shftv[0] = shftv_[0];
 
 // ACONTROL.NET (508) - pobb0t : or3
