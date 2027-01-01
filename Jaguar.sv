@@ -182,10 +182,6 @@ localparam CONF_STR = {
 	"P4O[55],Force Music CD,Off,On;",
 	"P4O[82],CD Timing,Accurate,Fast;",
 	"P4-;",
-	`ifndef MISTER_DUAL_SDRAM
-	"P4O[36:34],FastRAM1,0,1,2,3,4,5,6,7;",
-	"P4O[39:37],FastRAM2,7,6,5,4,3,2,1,0;",
-	`endif
 	"-;",
 	"R0,Reset;",
 	"J1,A,B,C,Option,Pause,1,2,3,4,5,6,7,8,9,0,Star,Hash;",
@@ -455,9 +451,11 @@ wire        aud_rd_trig;
 wire        lcnt;
 wire        clcnt;
 reg [22:20] cart_mask;
+reg cart_present = 0; // the last thing loaded was a cartridge, not a disc
 reg found_cd = 0;
 reg bios_overwrote = 0;
 reg cd_loaded = 0;
+reg cd_disc = 0; // a disc is in the drive; an eject mounts size 0
 reg old_cmc = 1'b0;
 
 wire cd_mount_prestart = !old_cmc && cd_media_change;
@@ -502,10 +500,16 @@ always @(posedge clk_sys) begin
 	if (|eep_clear)
 		eep_clear <= eep_clear - 1'b1;
 
-	if (cd_mount_prestart) begin
+	if (cart_download && ioctl_wr)
+		cart_present <= 1;
+
+	if (cd_mount_prestart)
+		cd_disc <= |img_size;
+	if (cd_mount_prestart && |img_size) begin // an eject has size 0
 		cd_loaded <= 1;
 		// cd_mount_start_pending <= 1;
 		cart_mask <= '0;
+		cart_present <= 0;
 		loader_addr <= 32'h0000_0000;
 		// if (~eeprom_save_enabled)
 		// 	eep_clear <= 6'b111111;
@@ -514,6 +518,24 @@ always @(posedge clk_sys) begin
 	// if (cd_mount_start) begin
 	// 	cd_mount_start_pending <= 0;
 	// end
+
+	// Also when the core is held in reset as the cartridge ends.
+	if (old_download && ~ioctl_download && cart_index) begin
+		cd_loaded <= 0;
+		cart_mask[22:20] = 3'h7; //not exact=don't modify
+		if (loader_addr[19:0]==20'h0) begin
+			if (loader_addr[24:20]==5'h1) begin
+				cart_mask[22:20] = 3'h0; // 1MB
+			end else if (loader_addr[24:20]==5'h2) begin
+				cart_mask[22:20] = 3'h1; // 2MB
+			end else if (loader_addr[24:20]==5'h4) begin
+				cart_mask[22:20] = 3'h3; // 4MB
+			end
+		end
+		if (loader_addr[23:0]==24'hFE0000) begin //technically should check next address
+	//			bios_overwrote <= 1;
+		end
+	end
 
 	if (reset && !ioctl_download) begin
 	//	ioctl_wait <= 0;
@@ -539,22 +561,6 @@ always @(posedge clk_sys) begin
 	//		timeout <= 3000000;
 			if (cdos_index) begin
 				found_cd <= 1;
-			end
-		end
-		if (old_download && ~ioctl_download && cart_index) begin
-			cd_loaded <= 0;
-			cart_mask[22:20] = 3'h7; //not exact=don't modify
-			if (loader_addr[19:0]==20'h0) begin
-				if (loader_addr[24:20]==5'h1) begin
-					cart_mask[22:20] = 3'h0; // 1MB
-				end else if (loader_addr[24:20]==5'h2) begin
-					cart_mask[22:20] = 3'h1; // 2MB
-				end else if (loader_addr[24:20]==5'h4) begin
-					cart_mask[22:20] = 3'h3; // 4MB
-				end
-			end
-			if (loader_addr[23:0]==24'hFE0000) begin //technically should check next address
-	//			bios_overwrote <= 1;
 			end
 		end
 		if (loader_wr) loader_addr <= loader_addr + 2'd2; // Writing a 16-bit WORD at a time!
@@ -623,14 +629,12 @@ wire [63:0] dram_d;
 `ifdef MISTER_DUAL_SDRAM
 wire ch1_64 = status[16];
 // wire hide_64 = 0;
-//`define FAST_SDRAM
 `else
 wire ch1_64 = 1;
 wire hide_64 = 1;
-`define FAST_SDRAM
 `endif
 // From SDRAM to the core.
-wire [63:0] dram_q = ch1_64 ? use_fastram ? {fastram[63:32], ch1_dout[31:0]} : ch1_dout[63:0] : {ch1_dout2[63:32], ch1_dout[31:0]};
+wire [63:0] dram_q = ch1_64 ? ch1_dout[63:0] : {ch1_dout2[63:32], ch1_dout[31:0]};
 
 wire [23:0] abus_out;
 wire [29:0] audbus_out;
@@ -701,10 +705,11 @@ wire gamedrive_enable = max_compat;
 wire patch_checksums = status[2] || max_compat;
 
 wire cd_drive_en = cd_loaded || status[52];
-wire cd_inserted = (cd_drive_en);
+wire cd_inserted = cd_disc;
 wire cd_latency_en = !status[82];
 
-wire cd_stream_reset = cd_drive_en && cd_media_change;
+wire cd_swap; // the program is waiting for a disc change
+wire cd_stream_reset = cd_drive_en && cd_media_change && !cd_swap;
 
 reg memtrak_bios_exists = 0;
 
@@ -751,6 +756,9 @@ jaguar #(.SYS_CLK_HZ(SYS_CLK_HZ)) jaguar_inst
 	.dram_addrp( dram_addressp ),
 	.dram_go_rd( dram_go_rd ),
 	.dram_rd_hi( dram_rd_hi ) ,
+	.dram_rd_all( dram_rd_all ) ,
+	.dram_late_en( dram_late_en ) ,
+	.dram_late( dram_late ) ,
 
 
 	.ram_rdy( ram_rdy ) ,		// input  ram_rdy
@@ -815,8 +823,10 @@ jaguar #(.SYS_CLK_HZ(SYS_CLK_HZ)) jaguar_inst
 	.vintbugfix( max_compat ),
 	.olpbugfix( max_compat ),
 	.cd_en( cd_drive_en ),
+	.cart_ee_en( cart_present && ~memtrack ),
 	.cd_ex( cd_inserted ),
 	.cd_latency_en( cd_latency_en ),
+	.cd_swap( cd_swap ),
 	.b_override(override),
 	.auto_eeprom(max_compat),
 	.addr_ch3(addr_ch3[23:0]),
@@ -1132,6 +1142,9 @@ wire [63:0] ch1_din = dram_d;	// Write data, from core to SDRAM.
 wire dram_startwep;
 wire dram_go_rd;
 wire dram_rd_hi;
+wire dram_rd_all;
+wire dram_late_en;
+wire [31:0] dram_late;
 wire [7:0] dram_be;
 wire [23:0] dram_address;
 wire [10:3] dram_addressp;
@@ -1218,9 +1231,19 @@ wire [3:0] use_b;
 // nvme_b, but force the local RAM window to the 16-bit steering path.
 assign use_b[3:2] = override ? bios_b : memtrack_ram ? 2'b01 : memtrack ? nvme_b : cart_b;
 assign use_b[1:0] = addr_b;
-assign cart_q[31:16] = cart_qs[31:16];
-assign cart_q[15:8] = (use_b[2] && ~use_b[1]) ? cart_qs[31:24] : cart_qs[15:8]; // 16bit high or default
-assign cart_q[7:0] = (use_b==4'b1000) ? cart_qs[31:24] // 8 bit
+
+// The bus is pulled up: lanes that a 16-bit or 8-bit ROM does not have read as 1s, and so does an empty slot.
+// Memory Track puts its data on other lanes than its ROM, so it keeps them all.
+reg [2:0] open_lanes = 3'b000; // 31:16, 15:8, 7:0
+always @(posedge clk_sys)
+	open_lanes <= override      ? {|bios_b, bios_b[1], 1'b0} :
+	              memtrack      ? 3'b000 :
+	              ~cart_present ? 3'b111 :
+	                              {|cart_b, cart_b[1], 1'b0};
+assign cart_q[31:16] = open_lanes[2] ? 16'hFFFF : cart_qs[31:16];
+assign cart_q[15:8] = open_lanes[1] ? 8'hFF : (use_b[2] && ~use_b[1]) ? cart_qs[31:24] : cart_qs[15:8]; // 16bit high or default
+assign cart_q[7:0] = open_lanes[0] ? 8'hFF
+	:(use_b==4'b1000) ? cart_qs[31:24] // 8 bit
 	:(use_b==4'b1001) ? cart_qs[23:16] // 8 bit
 	:(use_b==4'b1010) ? cart_qs[15:8]  // 8 bit
 	:(use_b==4'b1011) ? cart_qs[7:0]  // 8 bit
@@ -1270,92 +1293,6 @@ always @(posedge clk_sys) begin
 	// end
 end
 
-//`define FAST_SDRAM
-`ifdef FAST_SDRAM
-reg [7:0] cas_latch;
-wire [17:0] sdram_addr;
-assign sdram_addr[17:8] = ras_latch[9:0];
-assign sdram_addr[7:0] = cas_latch[7:0];
-wire [63:32] fastram0;
-wire [63:32] fastram1;
-wire [63:32] fastram2;
-wire cache0 = sdram_addr[17:15] == status[36:34];
-wire cache1 = !memtrack && (sdram_addr[17:15] == (status[39:37] ^ 3'b111));
-wire cache2 = sdram_addr[17:15] == (status[36:34] ^ 3'b001);
-wire [3:0] wr0 = {4{fastram_w & cache0}} & ch1_be[7:4];
-wire [3:0] wr1 = {4{fastram_w & cache1}} & ch1_be[7:4];
-wire [3:0] wr2 = {4{fastram_w & cache2}} & ch1_be[7:4];
-assign fastram[63:32] = cache1 ? fastram1[63:32] : cache2 ? fastram2[63:32] : fastram0[63:32];
-wire use_fastram = (cache0 || cache1 || cache2); // 256K = 1/4 of address coverage
-wire [63:32] fastram;
-reg fastram_w;
-reg old_ch1_reqw;
-always @(posedge clk_ram)
-begin
-	fastram_w <= 0;
-	old_ch1_reqw <= ch1_reqw;
-	if (ch1_reqr)
-		cas_latch <= dram_addressp[10:3];
-	if (ch1_reqw)
-		cas_latch <= dram_a[7:0];
-	if (old_ch1_reqw && use_fastram)
-		fastram_w <= 1;
-end
-
-spram_byte_32x15 fastcache0
-(
-	.clk   ( clk_sys ),
-	.addr  ( sdram_addr[14:0] ),
-	.din   ( ch1_din[63:32] ),
-	.wr    ( wr0 ),
-	.dout  ( fastram0[63:32] )
-);
-
-spram_byte_32x15 fastcache1_sdram
-(
-	.clk        ( clk_sys ),
-	.addr       ( sdram_addr[14:0] ),
-	.din        ( ch1_din[63:32] ),
-	.wr         ( memtrack ? 4'b0000 : wr1 ),
-	.dout       ( fastram1[63:32] ),
-	.addr_b     ( 15'd0 ),
-	.din_b      ( 32'd0 ),
-	.wr_b       ( 4'd0 ),
-	.dout_b     ( ),
-	.use_16_bit ( memtrack ),
-	.addr_16    ( memtrack_fastcache_addr ),
-	.dout_16    ( memtrack_fastcache_q16 ),
-	.din_16     ( dram_d[15:0] ),
-	.wr_16      ( memtrack_wr_valid ? memtrack_wr_be : 2'b00 ),
-	.addr_b_16  ( memtrack_hps_addr ),
-	.dout_b_16  ( memtrack_hps_q16 ),
-	.din_b_16   ( sd_buff_dout ),
-	.wr_b_16    ( memtrack_fastcache_hps_wr ? 2'b11 : 2'b00 )
-);
-
-spram_byte_32x15 fastcache2
-(
-	.clk   ( clk_sys ),
-	.addr  ( use_fastram ? sdram_addr[14:0] : os_rom_addr[16:2]),
-	.din   ( use_fastram ? ch1_din[63:32] : {4{os_rom_din[7:0]}} ),
-	.wr    ( use_fastram ? wr2 : os_wren ? (4'h1 << os_rom_addr[1:0]) : 4'b0),
-	.dout  ( fastram2[63:32] )
-);
-// Ram for the bios
-/*spram #(.addr_width(17), .data_width(8), .mem_name("OS_R")) os_rom_bram_inst
-(
-	.clock   ( clk_sys ),
-
-	.address ( os_rom_addr ),
-	.data    ( os_rom_din ),
-	.wren    ( os_wren ),
-
-	.q       ( os_rom_dout )
-);
-*/
-`else
-wire use_fastram = 0;
-wire [63:32] fastram = 0;
 wire [63:32] fastram2;
 
 spram_byte_32x15 fastcache2
@@ -1366,13 +1303,12 @@ spram_byte_32x15 fastcache2
 	.wr    ( os_wren ? (4'h1 << os_rom_addr[1:0]) : 4'b0),
 	.dout  ( fastram2[63:32] )
 );
-`endif
 
 assign memtrack = (status[56] || cd_loaded) && memtrak_bios_exists;
 reg old_memtrack = 1'b0;
 always @(posedge clk_sys) old_memtrack <= memtrack;
 wire memtrack_enable = memtrack && !old_memtrack;
-assign memtrack_reload_pulse = (cd_mount_start && memtrack) ||
+assign memtrack_reload_pulse = (cd_mount_start && memtrack && !cd_swap) ||
                                (memtrack_enable && !cd_media_change);
 wire memtrack_wr = memtrack && ram_write_req;
 wire memtrack_ram = memtrack && abus_out[23:20]==4'h9;
@@ -1432,7 +1368,6 @@ wire [15:0] memtrack_wr_data = dram_d[15:0];
 assign memtrack_hps_addr = {memtrak_slot_lba[7:0], sd_buff_addr};
 assign memtrack_fastcache_q = addr_b[1] ? {16'h0000, memtrack_fastcache_q16} : {memtrack_fastcache_q16, 16'h0000};
 
-`ifndef FAST_SDRAM
 // Local memtrack RAM backing store for the full 0x900000-0x91FFFF Romulator window.
 spram_byte_32x15 fastcache1
 (
@@ -1455,7 +1390,6 @@ spram_byte_32x15 fastcache1
 	.din_b_16   ( sd_buff_dout ),
 	.wr_b_16    ( memtrack_fastcache_hps_wr ? 2'b11 : 2'b00 )
 );
-`endif
 wire [31:0] cart_qs = memtrack_rdo1 ? 32'h00550055 : memtrack_ram ? memtrack_fastcache_q : (!os_rd_trig && !override && memtrack && !memtrack_ram) ? {cart_qsc[31:24],cart_qsc[23:16],cart_qsc[15:8],cart_qsc[7:0]} : cart_qsc;
 wire [31:0] cart_qsc;
 
@@ -1548,6 +1482,9 @@ sdram sdram
 	.ch1_be             ({ch1_be[7:6], ch1_be[5:4], ch1_be[3:2], ch1_be[1:0]}),
 	.ch1_ready          (ch1a_ready),
 	.ch1_hi             (dram_rd_hi),
+	.ch1_all            (dram_rd_all),
+	.ch1_late_en        (dram_late_en),
+	.ch1_late           (dram_late),
 	.ch1_64             (ch1_64),
 
 	.ch2_addr           (cart_ch2_addr),    // 24 bit address for 8bit mode. addr[0] = 0 for 16bit mode for correct operations. 23'h7E0000=24'hFC0000
@@ -1604,6 +1541,9 @@ sdram sdram2
 	.ch1_be             ({4'h0, ch1_be[7:6], ch1_be[5:4]}),
 	.ch1_ready          (ch1b_ready),
 	.ch1_hi             (1'b0),
+	.ch1_all            (1'b0),
+	.ch1_late_en        (),
+	.ch1_late           (),
 	.ch1_64             (0),
 
 	.ch2_addr           ({23'h0}),    // 24 bit address for 8bit mode. addr[0] = 0 for 16bit mode for correct operations.
@@ -1862,7 +1802,7 @@ jaguar_save_slot #(
 	.save_req(status[11]),
 	.autosave_disable(status[13]),
 	.osd_status(OSD_STATUS),
-	.dirty_pulse(~memtrack && ~cd_drive_en && (cart_bram_wr /*|| (dbgram_w && status[62])*/)),
+	.dirty_pulse(~memtrack && cart_present && (cart_bram_wr /*|| (dbgram_w && status[62])*/)),
 	.mounted_writable(cart_save_enabled),
 	.pending(cart_save_pending),
 	.busy(cart_save_busy),
@@ -1882,9 +1822,7 @@ jaguar_save_slot #(
 	.mount_readonly(img_readonly),
 	.mount_size(img_size),
 	.load_req(status[12]),
-	// FastRAM and MemoryTrack share this block in the single-RAM build. A
-	// cartridge can therefore overwrite the boot-time JMC contents. Reload the
-	// mounted JMC whenever a newly mounted CD actually needs MemoryTrack.
+	// Reload the mounted JMC whenever a newly mounted CD actually needs MemoryTrack.
 	.reload_pulse(memtrack_reload_pulse),
 	.save_req(status[11]),
 	.autosave_disable(status[13]),

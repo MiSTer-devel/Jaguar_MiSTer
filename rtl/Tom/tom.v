@@ -88,6 +88,8 @@ module _tom
 	output [7:0] we,
 	output startwep,
 	output [7:0] bmp_next,
+	input late_en,
+	input [31:0] late,
 	output startwe,
 	output [10:3] atp,
 	input turbo,
@@ -956,6 +958,8 @@ _dbus dbus_inst
 	.dout /* OUT */ (dout[31:16]),
 	.d5 /* OUT */ (dout[63:32]),
 	.d /* OUT */ (d[63:0]),
+	.late_en(late_en),
+	.late(late[31:0]),
 	.sys_clk(sys_clk) // Generated
 );
 
@@ -1381,6 +1385,9 @@ assign mreq_out = (mreq_gpu_oe ? mreq_gpu_out : 1'b0) | (mreq_mem_oe ? mreq_mem_
 assign mreq_oe = mreq_gpu_oe | mreq_mem_oe | mreq_ob_oe | mreq_misc_oe;
 
 // --- Compiler-generated local PE for BUS dr[0]
+// Bits without a driver keep what dr carried last: MEMCON1, or the register before in a longer read.
+reg [15:0] dr_held = 16'h0;
+always @(posedge sys_clk) dr_held <= dr_out;
 assign dr_out[8:0] = (dr_gpu_oe ? dr_gpu_out[8:0] : 9'h0)
                    | (dr_vid_11_0_oe ? dr_vid_out[8:0] : 9'h0)
                    | (dr_pix_8_0_oe ? dr_pix_out[8:0] : 9'h0)
@@ -1388,7 +1395,8 @@ assign dr_out[8:0] = (dr_gpu_oe ? dr_gpu_out[8:0] : 9'h0)
                    | (dr_ob_oe ? dr_ob_out[8:0] : 9'h0)
                    | (dr_obdata_oe ? dr_obdata_out[8:0] : 9'h0)
                    | (dr_lbuf_oe ? dr_lbuf_out[8:0] : 9'h0)
-                   | (dr_misc_oe ? dr_misc_out[8:0] : 9'h0);
+                   | (dr_misc_oe ? dr_misc_out[8:0] : 9'h0)
+                   | (dr_8_0_oe ? 9'h0 : dr_held[8:0]);
 assign dr_8_0_oe = dr_gpu_oe | dr_vid_11_0_oe | dr_pix_8_0_oe | dr_abus_oe | dr_ob_oe | dr_obdata_oe | dr_lbuf_oe | dr_misc_oe;
 
 assign dr_out[11:9] = (dr_gpu_oe ? dr_gpu_out[11:9] : 3'h0)
@@ -1397,7 +1405,8 @@ assign dr_out[11:9] = (dr_gpu_oe ? dr_gpu_out[11:9] : 3'h0)
                     | (dr_ob_oe ? dr_ob_out[11:9] : 3'h0)
                     | (dr_obdata_oe ? dr_obdata_out[11:9] : 3'h0)
                     | (dr_lbuf_oe ? dr_lbuf_out[11:9] : 3'h0)
-                    | (dr_misc_oe ? dr_misc_out[11:9] : 3'h0);
+                    | (dr_misc_oe ? dr_misc_out[11:9] : 3'h0)
+                    | (dr_11_9_oe ? 3'h0 : dr_held[11:9]);
 assign dr_11_9_oe = dr_gpu_oe | dr_vid_11_0_oe | dr_abus_oe | dr_ob_oe | dr_obdata_oe | dr_lbuf_oe | dr_misc_oe;
 
 assign dr_out[15:12] = (dr_gpu_oe ? dr_gpu_out[15:12] : 4'h0)
@@ -1406,7 +1415,8 @@ assign dr_out[15:12] = (dr_gpu_oe ? dr_gpu_out[15:12] : 4'h0)
                      | (dr_ob_oe ? dr_ob_out[15:12] : 4'h0)
                      | (dr_obdata_oe ? dr_obdata_out[15:12] : 4'h0)
                      | (dr_lbuf_oe ? dr_lbuf_out[15:12] : 4'h0)
-                     | ((dr_misc_oe | dr_misc_15_12_oe) ? dr_misc_out[15:12] : 4'h0);
+                     | ((dr_misc_oe | dr_misc_15_12_oe) ? dr_misc_out[15:12] : 4'h0)
+                     | (dr_15_12_oe ? 4'h0 : dr_held[15:12]);
 assign dr_15_12_oe = dr_gpu_oe | dr_vid_15_12_oe | dr_abus_oe | dr_ob_oe | dr_obdata_oe | dr_lbuf_oe | dr_misc_oe | dr_misc_15_12_oe;
 
 // --- Compiler-generated local PE for BUS justify

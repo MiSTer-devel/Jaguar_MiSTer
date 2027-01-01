@@ -1205,11 +1205,18 @@ assign remgte2 = ~notremgte2;
 assign remgte1 = |xrem[8:5];
 
 // --- Compiler-generated local PE for BUS pda<0>
-assign pda_out[15:0] = ((clut_a_a0_oe) ? clut_a_a0_out[15:0] : 16'h0000) | ((clut_a_a1_oe) ? clut_a_a1_out[15:0] : 16'h0000);
+// A palette write while an object is drawn has no driver here: the RAMs store the colours last looked up.
+reg [15:0] pda_held = 16'h0;
+reg [15:0] pdb_held = 16'h0;
+always @(posedge sys_clk) begin
+	pda_held <= pda_out;
+	pdb_held <= pdb_out;
+end
+assign pda_out[15:0] = ((clut_a_a0_oe) ? clut_a_a0_out[15:0] : 16'h0000) | ((clut_a_a1_oe) ? clut_a_a1_out[15:0] : 16'h0000) | ((pda_oe) ? 16'h0000 : pda_held[15:0]);
 assign pda_oe = clut_a_a0_oe | clut_a_a1_oe;
 
 // --- Compiler-generated local PE for BUS pda<15>
-assign pdb_out[15:0] = ((clut_b_a0_oe) ? clut_b_a0_out[15:0] : 16'h0000) | ((clut_b_a1_oe) ? clut_b_a1_out[15:0] : 16'h0000);
+assign pdb_out[15:0] = ((clut_b_a0_oe) ? clut_b_a0_out[15:0] : 16'h0000) | ((clut_b_a1_oe) ? clut_b_a1_out[15:0] : 16'h0000) | ((pdb_oe) ? 16'h0000 : pdb_held[15:0]);
 assign pdb_oe = clut_b_a0_oe | clut_b_a1_oe;
 
 endmodule

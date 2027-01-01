@@ -442,7 +442,7 @@ _divider divide_inst
 );
 
 // GRAPHICS.NET (155) - registers : registers
-_registers registers_inst
+_registers #(.JERRY(0)) registers_inst
 (
 	.srcd /* OUT */ (srcd[31:0]),
 	.srcdp /* OUT */ (srcdp[31:0]),

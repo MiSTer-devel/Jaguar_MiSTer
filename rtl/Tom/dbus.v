@@ -18,6 +18,8 @@ module _dbus
 	output [31:16] dout,
 	output [63:32] d5,
 	output [63:0] d,
+	input late_en,          // single SDRAM: din[63:32] of a 64-bit read has just arrived, on late
+	input [31:0] late,
 	input sys_clk // Generated
 );
 wire [15:0] d3i;
@@ -51,6 +53,13 @@ _up d4_inst
 	.dmuxu /* IN */ (dmuxu[2:0]),
 	.dout /* OUT */ (d4[63:8])
 );
+
+// From one SDRAM module the upper half of a 64-bit read comes too late for the way through d4, in p2 or p3.
+// It enters d5 here, unshifted as in every 64-bit read, and stays until stdata has taken it at the end of p0.
+reg late_kept = 1'b0;
+always @(posedge sys_clk) late_kept <= late_en | (late_kept & ~clk);
+wire [63:32] d4_d5 = (late_en) ? late[31:0] : (late_kept) ? d5_obuf[63:32] : d4[63:32];
+wire [63:32] d4_st = (late_kept) ? d5_obuf[63:32] : d4[63:32];
 
 // DBUS.NET (63) - d5[0-7] : stlatch
 reg [63:0] stdata = 64'h0000000000000000;
@@ -121,14 +130,14 @@ end
 always @(posedge sys_clk)
 begin
 	if (dinlatch[4]) begin
-		d5_obuf[39:32] <= d4[39:32];
+		d5_obuf[39:32] <= d4_d5[39:32];
 	end else begin
 		d5_obuf[39:32] <= stdata[39:32];
 	end
 
 	if (clk) begin
 		if (dinlatch[4]) begin
-			stdata[39:32] <= d4[39:32];
+			stdata[39:32] <= d4_st[39:32];
 		end
 	end
 end
@@ -137,14 +146,14 @@ end
 always @(posedge sys_clk)
 begin
 	if (dinlatch[5]) begin
-		d5_obuf[47:40] <= d4[47:40];
+		d5_obuf[47:40] <= d4_d5[47:40];
 	end else begin
 		d5_obuf[47:40] <= stdata[47:40];
 	end
 
 	if (clk) begin
 		if (dinlatch[5]) begin
-			stdata[47:40] <= d4[47:40];
+			stdata[47:40] <= d4_st[47:40];
 		end
 	end
 end
@@ -153,14 +162,14 @@ end
 always @(posedge sys_clk)
 begin
 	if (dinlatch[6]) begin
-		d5_obuf[55:48] <= d4[55:48];
+		d5_obuf[55:48] <= d4_d5[55:48];
 	end else begin
 		d5_obuf[55:48] <= stdata[55:48];
 	end
 
 	if (clk) begin
 		if (dinlatch[6]) begin
-			stdata[55:48] <= d4[55:48];
+			stdata[55:48] <= d4_st[55:48];
 		end
 	end
 end
@@ -169,14 +178,14 @@ end
 always @(posedge sys_clk)
 begin
 	if (dinlatch[7]) begin
-		d5_obuf[63:56] <= d4[63:56];
+		d5_obuf[63:56] <= d4_d5[63:56];
 	end else begin
 		d5_obuf[63:56] <= stdata[63:56];
 	end
 
 	if (clk) begin
 		if (dinlatch[7]) begin
-			stdata[63:56] <= d4[63:56];
+			stdata[63:56] <= d4_st[63:56];
 		end
 	end
 end
@@ -194,7 +203,7 @@ assign d[15:0] = dout_[15:0];
 assign d[31:16] = dout_obuf[31:16];
 
 // DBUS.NET (97) - d[32-63] : nivm
-assign d[63:32] = d5_obuf[63:32];
+assign d[63:32] = (late_en) ? late[31:0] : d5_obuf[63:32]; // at once: the blitter's target latch closes in p3
 
 // DBUS.NET (101) - vd[0-5] : mx2
 // DBUS.NET (102) - vd[6] : mx2

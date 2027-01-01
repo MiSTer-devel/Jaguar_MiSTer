@@ -26,11 +26,11 @@ module jag_controller_mux (
 	input but_hash
 );
 
-assign row_n[5:0] = (!col_n[3]) ? ~{but_hash, but_9, but_6, but_3, but_option, 1'b0} :
-						  (!col_n[2]) ? ~{but_0, but_8, but_5, but_2, but_c, 1'b0} :
-						  (!col_n[1]) ? ~{but_star, but_7, but_4, but_1, but_b, 1'b0} :
-						  (!col_n[0]) ? ~{but_up, but_down, but_left, but_right, but_a, but_pause} :
-																							~6'b000000;
+// The rows are wired together on pull-ups: a pressed key in any selected column pulls its row low.
+assign row_n[5:0] = ~(({6{~col_n[3]}} & {but_hash, but_9, but_6, but_3, but_option, 1'b0}) |
+                      ({6{~col_n[2]}} & {but_0, but_8, but_5, but_2, but_c, 1'b0}) |
+                      ({6{~col_n[1]}} & {but_star, but_7, but_4, but_1, but_b, 1'b0}) |
+                      ({6{~col_n[0]}} & {but_up, but_down, but_left, but_right, but_a, but_pause}));
 
 
 endmodule

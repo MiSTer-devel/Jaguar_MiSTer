@@ -446,7 +446,7 @@ _divider divide_inst
 );
 
 // DSP.NET (154) - registers : registers
-_registers registers_inst
+_registers #(.JERRY(1)) registers_inst
 (
 	.srcd /* OUT */ (srcd[31:0]),
 	.srcdp /* OUT */ (srcdp[31:0]),
@@ -643,7 +643,7 @@ assign gpu_data_in[31:16] = gpu_data_out[31:16];
 // --- Compiler-generated local PE for BUS gpu_data<0>
 // Reads nobody answers, e.g. of a write-only register, return what the bus last carried.
 reg [31:0] gpu_data_held = 32'h0;
-always @(posedge sys_clk) if (gpu_data_oe) gpu_data_held <= gpu_data_out;
+always @(posedge sys_clk) if (gpu_data_oe) gpu_data_held <= gpu_data_in; // with the I2S word, which joins later
 assign gpu_data_out[31:0] = (gpu_data_ins_oe ? gpu_data_ins_out[31:0] : 32'h0)
                           | (gpu_data_arith_oe ? gpu_data_arith_out[31:0] : 32'h0)
                           | (gpu_data_div_oe ? gpu_data_div_out[31:0] : 32'h0)

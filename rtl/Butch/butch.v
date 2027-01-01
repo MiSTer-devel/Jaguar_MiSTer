@@ -1,7 +1,7 @@
 // altera message_off 10036
 
 // Functional; no netlist
-module _butch
+module _butch #(parameter [16:0] CLK_PER_MS = 17'd106364)
 (
 	input resetl,
 	input clk,
@@ -49,6 +49,7 @@ module _butch
 	output underflowo,
 	output errflowo,
 	output unhandledo,
+	output cd_swap,
 	input cd_valid,
 	input cd_sector2448,
 	input sys_clk
@@ -62,7 +63,15 @@ localparam [7:0] DSA_ERR_FOCUS_NO_DISC = 8'h02;
 localparam [7:0] DSA_ERR_TOC_STALE     = 8'h08;
 localparam [7:0] DSA_ERR_ILLEGAL_CMD   = 8'h22;
 localparam [7:0] DSA_ERR_ILLEGAL_VALUE = 8'h29;
-localparam [19:0] DSA_STATUS_SETTLE_CYCLES = 20'd262143;
+// Drive times in ms, measured on a console except where noted.
+localparam [11:0] DSA_ANSWER_MS = 12'd7;    // status; assumed for the other simple answers
+localparam [11:0] DSA_WORD_MS   = 12'd6;    // between the words of one answer
+localparam [11:0] DSA_TOC_MS    = 12'd700;
+localparam [11:0] DSA_SPIN_MS   = 12'd67;
+localparam [11:0] DSA_STOP_MS   = 12'd2300;
+localparam [11:0] DSA_SEEK_MS   = 12'd80;   // plus the head's travel, see head_ms
+localparam [11:0] DSA_FAST_MS   = 12'd10;   // any seek with latency off
+localparam [8:0]  DSA_SWAP_MS   = 9'd500;   // not a console time: a new disc reads as "no disc" this long
 localparam [2:0] STOP_FLUSH_WS_COUNT = 3'd4;
 localparam [15:0] DATA_WAIT_TIMEOUT = 16'hFFFF;
 //BUTCH     equ  $DFFF00	; base of Butch=interrupt control register, R/W
@@ -290,9 +299,6 @@ wire cdkartpullreset = butch_reg[0][20];
 //-CD Schematics show the ECPUCLK signal from the Jag console of 26.5909/2=13.6MHz
 //- and two crystals: 33.8688MHz going to the decoder and 12MHz going to the CD Micro. How these are being conditioned is not clear
 //-If running at 12MHz it would be ~575 sys clocks [26.5MHz*4] (communication operating at CD Micro clock rate with only 65 states per transaction with no processing time)
-//-currently only getfulltoc 0x1400 using					updrespa <= 9'h1FF=d511;
-//                pause      0x0400 using					updpaus  <= 11'h7FF=d2047;
-//                unpause    0x0500 using					updpaus  <= 11'h7FF=d2047;
 
 //I2CNTRL   equ  BUTCH+$10	; i2s bus control register, R/W
 //setup:
@@ -349,13 +355,17 @@ wire i2s_jerry = butch_reg[4][1];
 wire i2s_fifo_enabled = butch_reg[4][2]; // guess. turned on in read handler (gas/das) where labeled as Disable SUBCODE Match // pulsed to low in CD_setup
 wire i2s_16bit = butch_reg[4][3]; // ? only affects i2s format?
 wire i2s_fifonempty = i2s_rfifopos != i2s_wfifopos;//butch_reg[4][4];
-reg [31:0] ds_resp [0:5];
+reg [31:0] ds_resp [0:4];
 reg [2:0] ds_resp_idx;
-reg [2:0] ds_resp_size; // max = 6
-reg [6:0] ds_resp_loop; // max = numtracks=99
+reg [2:0] ds_resp_size; // max = 5
+reg [6:0] ds_resp_loop; // Long TOC: last track of the session, 0 = not sending it
 reg updresp; // signals for TOC responses to move to next one
 reg [8:0] updrespa;
-reg [12:0] updpaus;
+reg dsa_ready;          // the drive has an answer in ds_resp
+reg [11:0] dsa_ms;      // ms until its next word can arrive
+reg [1:0] dsa_tx_ms;    // ms until the command word has gone out
+reg [15:0] dsa_rx;      // last answer word; stays readable after its flag is cleared
+reg disc_spinning;
 
 //SBCNTRL   equ  BUTCH+$14	; CD subcode control register, R/W
 //SUBDATA   equ  BUTCH+$18	; Subcode data register A
@@ -516,7 +526,7 @@ assign hackbus2 = 1'b0;//cd_en && aud_sess && (({ain[23:1],1'b0}==24'h050EC0)) &
 assign override = cdbios && cd_en;
 assign doe = cd_en && oet && (breg);// || (!cdbios && caddr)); // not sure how mirroring applies or if reading is sometimes disabled - probably disabled when cdbios is disabled to allow cart pass through for >=4MB
 assign dout[31:0] = (aeven) ? dout_t[31:0] : {dout_t[15:0],dout_t[15:0]};
-wire [31:0] dout_t = doe_ds ? ds_resp[ds_resp_idx] : doe_suba ? subrespa : doe_subb ? subrespb : doe_fif ? cur_i2s_fifo : butch_reg[ain[5:2]];
+wire [31:0] dout_t = doe_ds ? {16'h0000,dsa_rx} : doe_suba ? subrespa : doe_subb ? subrespb : doe_fif ? cur_i2s_fifo : butch_reg[ain[5:2]];
 wire aeven = (ain[1]==1'b0); //even is high [31:16]
 wire breg = ain[23:8]==24'hdfff;
 wire caddr = ain[23:22]==2'b10;
@@ -618,7 +628,6 @@ reg goto_found_pending_rsp;
 reg scan_goto_pending;
 reg leadout_title_pending;
 reg leadout_seen;
-reg mode_pending_rsp;
 
 reg updabs;
 reg updabs_req;
@@ -642,11 +651,21 @@ reg [25:4] taud3_add;
 reg [5:0] subtseconds; // 0-59
 reg [5:0] subtrseconds; // 0-59
 reg [15:0] last_ds;
-reg [31:0] seek_delay;
-reg [31:0] seek_delay_set;
+reg [16:0] ms_div;
+wire ms_tick = (ms_div == 17'h0);
+reg [11:0] seek_ms;     // ms until the head is on the target, or the disc has stopped or spun up
+reg seek_fetch;
+reg play_seek;          // Play Title: seek time not yet known
+reg play_seek_rd, play_seek_rd2;
+wire play_wait = play_title_pending_rsp && (play_seek || (seek_ms != 12'h0));
+reg servo_pending;      // Stop or Spin Up: servo_word is the answer once seek_ms is over
+reg [15:0] servo_word;
+reg servo_in_resp;      // ds_resp holds servo_word, not yet sent
+wire ds_wr = wet && breg && ds_a && !ewe0l;
+reg old_ds_wr;
 reg old_cd_ex;
 reg old_toc_ready;
-reg [19:0] dsa_status_settle;
+reg [8:0] dsa_status_settle;
 reg [2:0] stop_flush_ws;
 
 reg overflow;
@@ -672,7 +691,8 @@ reg [7:0] dsa_last_error;
 task queue_dsa_error;
 	input [7:0] error_code;
 begin
-	butch_reg[0][13] <= 1'b1;
+	dsa_ready <= 1'b1;
+	dsa_ms <= DSA_ANSWER_MS;
 	ds_resp[0] <= 32'h0400 | error_code;
 	ds_resp_idx <= 3'h0;
 	ds_resp_size <= 3'h1;
@@ -720,7 +740,6 @@ begin
 	data_wait_cycles <= 16'h0000;
 	leadout_title_pending <= 1'b0;
 	leadout_seen <= 1'b0;
-	mode_pending_rsp <= 1'b0;
 end
 endtask
 
@@ -737,7 +756,6 @@ begin
 	data_wait_pending <= 1'b0;
 	data_wait_cycles <= 16'h0000;
 	leadout_title_pending <= 1'b0;
-	mode_pending_rsp <= 1'b0;
 end
 endtask
 
@@ -797,12 +815,15 @@ reg dsa_sess_valid [0:DSA_MAX_SESSIONS-1];
 reg toc_ready;
 reg toc_done_pending;
 reg [7:0] toc_session_idx;
-reg [7:0] dsa_long_toc_session;
+reg [6:0] dsa_long_toc_first;
 integer dsa_sess_i;
 wire [7:0] dsa_presence_error = (!cd_ex) ? DSA_ERR_FOCUS_NO_DISC : DSA_ERR_TOC_STALE;
 wire dsa_disc_ready = cd_ex && toc_ready;
-wire dsa_status_settling = cd_ex && (!toc_ready || (dsa_status_settle != 20'h0));
-wire [31:0] dsa_disc_status_resp = !cd_ex ? 32'h0301 : (dsa_status_settling ? 32'h0402 : 32'h0300);
+wire dsa_status_settling = cd_ex && (!toc_ready || (dsa_status_settle != 9'h0));
+// Bit 0: a disc is in and its TOC is read. CD_switch waits for it to go low, then high.
+wire [31:0] dsa_disc_status_resp = (!cd_ex || dsa_status_settling) ? 32'h0300 : 32'h0303;
+// A program that turns off the lid-open reset (bit 19, CD_switch) expects to survive a disc change.
+assign cd_swap = cd_en && cdkartpullreset && !cdopenlidreset;
 wire [7:0] dsa_session_count = dsa_sess_count_toc;
 wire [7:0] dsa_last_sess_idx = (dsa_session_count != 8'h00) ? (dsa_session_count - 8'h1) : 8'h00;
 wire [7:0] dsa_visible_session_count = force_music_cd ? ((dsa_session_count != 8'h00) ? 8'h01 : 8'h00) : dsa_session_count;
@@ -828,19 +849,6 @@ wire [6:0] dsa_toc_pending_last_track = dsa_toc_pending_sess_valid ? dsa_sess_la
 wire [23:0] dsa_toc_pending_leadout = dsa_toc_pending_sess_valid ? dsa_sess_leadout[toc_read_pending_session] : 24'h0;
 wire dsa_spin_pending_sess_valid = (spin_up_pending_session < DSA_MAX_SESSIONS) ? dsa_sess_valid[spin_up_pending_session] : 1'b0;
 wire [6:0] dsa_spin_pending_first_track = dsa_spin_pending_sess_valid ? dsa_sess_first_track[spin_up_pending_session] : 7'h0;
-function [19:0] msf_to_frames;
-	input [6:0] mins;
-	input [5:0] secs;
-	input [6:0] frms;
-	reg [19:0] mins_frames;
-	reg [19:0] secs_frames;
-begin
-	mins_frames = {mins,12'h000} + {mins,8'h00} + {mins,7'h00} + {mins,4'h0} + {mins,2'h0};
-	secs_frames = {secs,6'h00} + {secs,3'h0} + {secs,1'b0} + {14'h0000,secs};
-	msf_to_frames = mins_frames + secs_frames + {13'h0000,frms};
-end
-endfunction
-
 function [15:0] msf_to_seconds;
 	input [6:0] mins;
 	input [5:0] secs;
@@ -858,21 +866,10 @@ wire subq_leadout = dsa_disc_ready && (dsa_session_count != 8'h00) && (cur_abs_p
 wire subq_program = dsa_disc_ready && !subq_leadout && (cur_abs_packed >= subq_track_start_packed);
 wire subq_pregap = dsa_disc_ready && !subq_leadout && !subq_program && (cur_abs_packed >= subq_track_pregap_packed);
 wire [22:0] dsa_goto_target_packed = {goto_minutes,2'b00,goto_seconds,1'b0,din[6:0]};
-wire [19:0] cur_abs_frames = msf_to_frames(cur_aminutes, cur_aseconds, cur_aframes);
-wire [19:0] goto_cmd_abs_frames_next = msf_to_frames(goto_minutes, goto_seconds, din[6:0]);
 wire [15:0] cuel_seconds = msf_to_seconds(cuel_dout[22:16], cuel_dout[13:8]);
 wire [22:0] ab_start_packed = {abaminutes,2'b00,abaseconds,1'b0,abaframes};
 wire [22:0] ab_end_packed = {abbminutes,2'b00,abbseconds,1'b0,abbframes};
 wire [22:0] ab_end_packed_next = {abbminutes,2'b00,abbseconds,1'b0,din[6:0]};
-wire [19:0] ab_start_frames = msf_to_frames(abaminutes, abaseconds, abaframes);
-wire [19:0] ab_end_frames = msf_to_frames(abbminutes, abbseconds, abbframes);
-wire [19:0] ab_end_frames_next = msf_to_frames(abbminutes, abbseconds, din[6:0]);
-wire [20:0] ab_start_delta_frames = (cur_abs_frames >= ab_start_frames) ?
-	({1'b0,cur_abs_frames} - {1'b0,ab_start_frames}) :
-	({1'b0,ab_start_frames} - {1'b0,cur_abs_frames});
-wire [20:0] goto_delta_frames = (cur_abs_frames >= goto_cmd_abs_frames_next) ?
-	({1'b0,cur_abs_frames} - {1'b0,goto_cmd_abs_frames_next}) :
-	({1'b0,goto_cmd_abs_frames_next} - {1'b0,cur_abs_frames});
 wire [22:0] dsa_disc_leadout_packed = {
 	dsa_sess_leadout[dsa_last_sess_idx][22:16],
 	2'b00,
@@ -882,47 +879,38 @@ wire [22:0] dsa_disc_leadout_packed = {
 };
 wire goto_target_past_leadout = (dsa_session_count != 8'h00) && (dsa_goto_target_packed >= dsa_disc_leadout_packed);
 wire [7:0] dsa_long_toc_ctrl_addr = (force_music_cd || (dat_track == 7'h0) || (cues_add < dat_track)) ? 8'h01 : 8'h41;
+// Servo commands replace each other. Info and mode commands run beside the servo command in progress.
+wire ds_servo = (din[15:8] <= 8'h03) || ((din[15:8] >= 8'h06) && (din[15:8] <= 8'h08)) ||
+	((din[15:8] >= 8'h10) && (din[15:8] <= 8'h14)) || (din[15:8] == 8'h18) || (din[15:12] == 4'h2);
 wire dsa_dac_mode_valid =
 	(din[7:0] <= 8'h09) ||
 	(din[7:0] == 8'h81) ||
 	(din[7:0] == 8'h82);
-localparam [31:0] DSA_DELAY_SEEK_TIER1 = 32'd3190800;   // ~30 ms
-localparam [31:0] DSA_DELAY_SEEK_TIER2 = 32'd9572400;   // ~90 ms
-localparam [31:0] DSA_DELAY_SEEK_TIER3 = 32'd15954000;  // ~150 ms
-localparam [31:0] DSA_DELAY_SEEK_TIER4 = 32'd23931000;  // ~225 ms
-localparam [31:0] DSA_DELAY_SEEK_TIER5 = 32'h0180_0000; // ~315 ms
-
-function [31:0] goto_seek_delay_cycles;
-	input [20:0] delta_frames;
-	input latency_en;
+// Where the head is, as ms of travel: 82 ms per mm of radius. Radius from playing time t in s, for a
+// standard disc (25 mm inner radius, 1.2 m/s, 1.6 um pitch): r^2 = 625 + 0.611 t. One entry per 16 s.
+function [12:0] isqrt;
+	input integer v;
+	integer b;
 begin
-	if (!latency_en) begin
-		if (delta_frames < 21'd75) begin
-			goto_seek_delay_cycles = 32'h0008_0000;
-		end else if (delta_frames < 21'd750) begin
-			goto_seek_delay_cycles = 32'h000A_0000;
-		end else if (delta_frames < 21'd4500) begin
-			goto_seek_delay_cycles = 32'h000C_0000;
-		end else if (delta_frames < 21'd22500) begin
-			goto_seek_delay_cycles = 32'h000E_0000;
-		end else begin
-			goto_seek_delay_cycles = 32'h0010_0000;
-		end
-	end else begin
-		if (delta_frames < 21'd75) begin
-			goto_seek_delay_cycles = DSA_DELAY_SEEK_TIER1;
-		end else if (delta_frames < 21'd750) begin
-			goto_seek_delay_cycles = DSA_DELAY_SEEK_TIER2;
-		end else if (delta_frames < 21'd4500) begin
-			goto_seek_delay_cycles = DSA_DELAY_SEEK_TIER3;
-		end else if (delta_frames < 21'd22500) begin
-			goto_seek_delay_cycles = DSA_DELAY_SEEK_TIER4;
-		end else begin
-			goto_seek_delay_cycles = DSA_DELAY_SEEK_TIER5;
-		end
-	end
+	isqrt = 13'h0;
+	for (b = 12; b >= 0; b = b - 1)
+		if ((isqrt + (1 << b)) * (isqrt + (1 << b)) <= v)
+			isqrt = isqrt + (13'h1 << b);
 end
 endfunction
+reg [12:0] head_ms [0:511];
+integer head_i;
+initial begin
+	for (head_i = 0; head_i < 512; head_i = head_i + 1)
+		head_ms[head_i] = isqrt(4202500 + 65752 * head_i);
+end
+wire [15:0] cur_abs_seconds = msf_to_seconds(cur_aminutes, cur_aseconds);
+reg [12:0] head_now;
+reg [12:0] head_from;
+always @(posedge sys_clk)
+	head_now <= head_ms[cur_abs_seconds[12:4]];
+wire [12:0] head_travel = (head_now >= head_from) ? (head_now - head_from) : (head_from - head_now);
+wire [11:0] head_seek_ms = cd_latency_en ? (DSA_SEEK_MS + head_travel[11:0]) : DSA_FAST_MS;
 
 assign cur_subq_tno = subq_leadout ? 8'hAA : ((subq_program || subq_pregap) ? bcd[atrack_safe] : 8'h00);
 assign cur_subq_index = subq_program ? 8'h01 : 8'h00;
@@ -936,7 +924,6 @@ initial begin
 	toc_ready <= 1'b0;
 	toc_done_pending <= 1'b0;
 	toc_session_idx <= 8'h0;
-	dsa_long_toc_session <= 8'h0;
 	goto_minutes <= 7'h0;
 	goto_seconds <= 6'h0;
 	seek_found_pending <= 1'b0;
@@ -946,7 +933,7 @@ initial begin
 	frame_irq_pending <= 1'b0;
 	old_cd_ex <= 1'b0;
 	old_toc_ready <= 1'b0;
-	dsa_status_settle <= 20'h0;
+	dsa_status_settle <= 9'h0;
 	stop_flush_ws <= 3'h0;
 	updabs_req <= 1'b0;
 	pause_mode_indicator <= 1'b0;
@@ -956,7 +943,6 @@ initial begin
 	scan_goto_pending <= 1'b0;
 	leadout_title_pending <= 1'b0;
 	leadout_seen <= 1'b0;
-	mode_pending_rsp <= 1'b0;
 	for (dsa_sess_i = 0; dsa_sess_i < DSA_MAX_SESSIONS; dsa_sess_i = dsa_sess_i + 1) begin
 		dsa_sess_first_track[dsa_sess_i] <= 7'h0;
 		dsa_sess_last_track[dsa_sess_i] <= 7'h0;
@@ -1074,7 +1060,6 @@ begin
 	recrc <= 1'b0;
 	updresp <= 1'b0;
 	updrespa <= 9'h0;
-	updpaus <= 13'h0;
 	aud_rd <= 1'b0;
 	old_doe_ds <= doe_ds;
 	old_doe_dsc <= doe_dsc;
@@ -1093,6 +1078,23 @@ begin
 	old_aud_rd3 <= old_aud_rd2;
 	old_upd_frames <= upd_frames;
 	butch_reg[11][3] <= eeprom_din;
+	ms_div <= ms_tick ? (CLK_PER_MS - 17'h1) : (ms_div - 17'h1);
+	if (ms_tick) begin
+		if (seek_ms != 12'h0)
+			seek_ms <= seek_ms - 12'h1;
+		if ((dsa_ms != 12'h0) && !butch_reg[0][13])
+			dsa_ms <= dsa_ms - 12'h1;
+		if (dsa_tx_ms != 2'h0)
+			dsa_tx_ms <= dsa_tx_ms - 2'h1;
+		if (dsa_tx_ms == 2'h1)
+			butch_reg[0][12] <= 1'b1;
+	end
+	if (play || spinpause || (seek != 8'h0))
+		disc_spinning <= 1'b1;
+	// Follows the head, and holds where it was from a command until the seek time is known.
+	old_ds_wr <= ds_wr;
+	if (!old_ds_wr && !play_seek && (seek == 8'h0))
+		head_from <= head_now;
 	if (!resetl) begin
 	hackwait <= 1'b0;
 	seek_count <= 8'h0;
@@ -1100,10 +1102,23 @@ begin
 		goto_minutes <= 7'h0;
 		goto_seconds <= 6'h0;
 		seek_found_pending <= 1'b0;
-		seek_delay_set <= DSA_DELAY_SEEK_TIER5;
+		ms_div <= 17'h0;
+		seek_ms <= 12'h0;
+		servo_pending <= 1'b0;
+		servo_in_resp <= 1'b0;
+		seek_fetch <= 1'b0;
+		play_seek <= 1'b0;
+		dsa_ready <= 1'b0;
+		dsa_ms <= 12'h0;
+		dsa_tx_ms <= 2'h0;
+		dsa_rx <= 16'h0;
+		disc_spinning <= 1'b0;
+		ds_resp_idx <= 3'h0;
+		ds_resp_size <= 3'h0;
+		ds_resp_loop <= 7'h0;
 		old_cd_ex <= 1'b0;
 		old_toc_ready <= 1'b0;
-		dsa_status_settle <= 20'h0;
+		dsa_status_settle <= 9'h0;
 		stop_flush_ws <= 3'h0;
 		subidx <= 4'h0;
 		sub_chunk_count <= 8'h0F;
@@ -1163,17 +1178,17 @@ begin
 		scan_goto_pending <= 1'b0;
 		leadout_title_pending <= 1'b0;
 		leadout_seen <= 1'b0;
-		mode_pending_rsp <= 1'b0;
 	end
 	if (!cdbios)
 		pastcdbios <= 1'b1;
 
 	if (!cd_ex) begin
-		dsa_status_settle <= 20'h0;
+		toc_ready <= 1'b0;
+		dsa_status_settle <= 9'h0;
 	end else if ((!old_cd_ex && cd_ex) || (!old_toc_ready && toc_ready) || (old_toc_ready && !toc_ready)) begin
-		dsa_status_settle <= DSA_STATUS_SETTLE_CYCLES;
-	end else if (dsa_status_settle != 20'h0) begin
-		dsa_status_settle <= dsa_status_settle - 20'h1;
+		dsa_status_settle <= DSA_SWAP_MS;
+	end else if (ms_tick && (dsa_status_settle != 9'h0)) begin
+		dsa_status_settle <= dsa_status_settle - 9'h1;
 	end
 
 	cues_wrr_next <= 0;
@@ -1193,7 +1208,6 @@ begin
 			toc_ready <= 1'b0;
 			toc_done_pending <= 1'b0;
 			toc_session_idx <= 8'h0;
-			dsa_long_toc_session <= 8'h0;
 			cue_tracks <= 7'h0;
 			aud_tracks <= 7'h0;
 			dat_tracks <= 7'h0;
@@ -1244,7 +1258,6 @@ begin
 			leadout_seen <= 1'b0;
 			subcode_irq_pending <= 1'b0;
 			frame_irq_pending <= 1'b0;
-			mode_pending_rsp <= 1'b0;
 			sub_chunk_count <= 8'h0F;
 			subidx <= 4'h0;
 			cues_addr <= 7'h1;
@@ -1342,18 +1355,24 @@ begin
 		cur_aseconds <= cues_dout[13:8];
 		cur_aminutes <= cues_dout[22:16];
 	end
-	if (play_title_pending_rsp && !updabs_req && !updabs && (ds_resp_size == 3'h0) && !ds_a && !found_wait && !found_wait2 && (sub_chunk_count != 8'h0F)) begin
-		butch_reg[0][12] <= 1'b1;
-		butch_reg[0][13] <= 1'b1;
+	play_seek_rd <= play_seek && !updabs_req && !updabs;
+	play_seek_rd2 <= play_seek_rd && play_seek;
+	if (play_seek_rd2) begin
+		play_seek <= 1'b0;
+		seek_ms <= head_seek_ms;
+	end
+	if (play_title_pending_rsp && !updabs_req && !updabs && !dsa_ready && (ds_resp_size == 3'h0) && !ds_a && !found_wait && !found_wait2 && (sub_chunk_count != 8'h0F)) begin
+		dsa_ready <= 1'b1;
 			ds_resp[0] <= 32'h0100;
 			ds_resp_size <= 3'h1;
 		ds_resp_idx <= 3'h0;
 		ds_resp_loop <= 7'h0;
 		play_title_pending_rsp <= 1'b0;
+		servo_word <= 16'h0100;
+		servo_in_resp <= 1'b1;
 	end
 	if (title_len_pending_rsp && (ds_resp_size == 3'h0) && !ds_a) begin
-		butch_reg[0][12] <= 1'b1;
-		butch_reg[0][13] <= 1'b1;
+		dsa_ready <= 1'b1;
 		ds_resp[0] <= 32'h0900 | cuel_seconds[7:0];
 		ds_resp[1] <= 32'h0A00 | cuel_seconds[15:8];
 		ds_resp_idx <= 3'h0;
@@ -1362,8 +1381,7 @@ begin
 		title_len_pending_rsp <= 1'b0;
 	end
 	if (toc_read_pending_rsp && (toc_ready || !cd_ex) && (ds_resp_size == 3'h0) && !ds_a) begin
-		butch_reg[0][12] <= 1'b1;
-		butch_reg[0][13] <= 1'b1;
+		dsa_ready <= 1'b1;
 		ds_resp_idx <= 3'h0;
 		ds_resp_loop <= 7'h0;
 		if (!cd_ex) begin
@@ -1382,7 +1400,6 @@ begin
 			goto_found_pending_rsp <= 1'b0;
 			ab_found_pending_rsp <= 1'b0;
 			scan_goto_pending <= 1'b0;
-			mode_pending_rsp <= 1'b0;
 			abplay <= 1'b0;
 			abseek <= 8'h0;
 			subcode_irq_pending <= 1'b0;
@@ -1422,8 +1439,7 @@ begin
 		toc_read_pending_rsp <= 1'b0;
 	end
 	if (spin_up_pending_rsp && (toc_ready || !cd_ex) && (ds_resp_size == 3'h0) && !ds_a) begin
-		butch_reg[0][12] <= 1'b1;
-		butch_reg[0][13] <= 1'b1;
+		dsa_ready <= 1'b1;
 		ds_resp_idx <= 3'h0;
 		ds_resp_size <= 3'h1;
 		ds_resp_loop <= 7'h0;
@@ -1457,14 +1473,23 @@ begin
 		end
 		spin_up_pending_rsp <= 1'b0;
 	end
-	if (goto_found_pending_rsp && (ds_resp_size <= 3'h1) && !ds_a && !butch_reg[0][13]) begin
-		butch_reg[0][12] <= 1'b1;
-		butch_reg[0][13] <= 1'b1;
+	if (servo_pending && (seek_ms == 12'h0) && !dsa_ready && !ds_a) begin
+		dsa_ready <= 1'b1;
+		ds_resp[0] <= {16'h0000,servo_word};
+		ds_resp_idx <= 3'h0;
+		ds_resp_size <= 3'h1;
+		servo_pending <= 1'b0;
+		servo_in_resp <= 1'b1;
+	end
+	if (goto_found_pending_rsp && !dsa_ready && !ds_a) begin
+		dsa_ready <= 1'b1;
 			ds_resp[0] <= 32'h0100;
 			ds_resp_size <= 3'h1;
 		ds_resp_idx <= 3'h0;
 		ds_resp_loop <= 7'h0;
 		goto_found_pending_rsp <= 1'b0;
+		servo_word <= 16'h0100;
+		servo_in_resp <= 1'b1;
 	end
 	if (gsubidx < 6'h30) begin
 		gsubidx <= gsubidx + 6'd1;
@@ -1568,21 +1593,21 @@ begin
 			end else begin
 			taud3_add[25:4] <= {taud_add[18:0],1'h0} + {taud_add[18:0]};
 			end
-			seek_delay <= seek_delay_set;
+			seek_ms <= head_seek_ms;
+			seek_fetch <= 1'b1;
 		end else if (seek[0]) begin
-			if (seek_delay != 0) begin
-				seek_delay <= seek_delay - 16'h1;
-				if (seek_delay == seek_delay_set) begin
+			if (seek_fetch || (seek_ms == 12'h0)) begin
+				seek_fetch <= 1'b0;
+				if (seek_fetch) begin
 					aud_add[29:0] <= {{taud2_add[29:8],4'h0} + {taud3_add[25:4]},4'h0};//[31:30] are always 0
 					aud_rd <= 1'b1;
-				end else if ((seek_delay == 31'h1) && aud_cbusy && !pause_mode_indicator) begin
-					seek_delay <= 31'h1;
-				end else if ((seek_delay == 31'h1) && cdrommd && !pause_mode_indicator && !cd_valid) begin
-					seek_delay <= 31'h1;
+				end else if (aud_cbusy && !pause_mode_indicator) begin
+					// the disc image is still loading
+				end else if (cdrommd && !pause_mode_indicator && !cd_valid) begin
 					if (!aud_busy && !aud_cbusy) begin
 						aud_rd <= 1'b1;
 					end
-				end else if (seek_delay == 31'h1) begin
+				end else begin
 					seek[0] <= 1'b0;
 					// *2352=<<11 + <<8 + <<5 + <<4
 					cur_samples <= 10'h0;
@@ -1606,14 +1631,8 @@ begin
 							ds_resp_size <= 3'h1;
 							ds_resp_idx <= 3'h0;
 							ds_resp_loop <= 7'h0;
-							butch_reg[0][13] <= 1'b1; // |= 0x2000
+							dsa_ready <= 1'b1;
 							ab_found_pending_rsp <= 1'b0;
-						end else if (cdrommd || pause_mode_indicator || scan_goto_pending) begin
-								ds_resp[0] <= 32'h0100;
-								ds_resp_size <= 3'h1;
-							ds_resp_idx <= 3'h0;
-							ds_resp_loop <= 7'h0;
-							butch_reg[0][13] <= 1'b1; // |= 0x2000
 						end else begin
 							goto_found_pending_rsp <= 1'b1;
 						end
@@ -1685,7 +1704,7 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 				end
 			end
 		end
-		if ((play || (stop != 1'b0) || (stop_flush_ws != 3'h0)) && !pause && !spinpause) begin
+		if ((play || (stop != 1'b0) || (stop_flush_ws != 3'h0)) && !pause && !spinpause && !play_wait) begin
 			old_ws <= wsout;
 			if (old_ws != wsout) begin
 				if (stop != 1'b0) begin
@@ -1700,7 +1719,6 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 						stop <= 1'b0;
 						i2s4w <= 1'b1;
 						sdin4[15:0] <= 16'h0;
-						butch_reg[0][13] <= 1'b1; // |= 0x2000
 					end
 				end else if (seek != 8'h0) begin
 					sdin[15:0] <= 16'h0;
@@ -1827,7 +1845,7 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 								ds_resp_idx <= 3'h0;
 								ds_resp_size <= 3'h1;
 								ds_resp_loop <= 7'h0;
-								butch_reg[0][13] <= 1'b1; // |= 0x2000
+								dsa_ready <= 1'b1;
 								i2s1w <= 1'b1;
 								i2s2w <= 1'b1;
 								sdin[15:0] <= 16'h0;
@@ -1891,17 +1909,18 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 		if (wet && ain[23:8]==24'hdfff) begin // restrict to lower 0-3f?
 		if (ain[5:2]==4'h0) begin  // BUTCH ICR
 			if (!ewe2l) begin
-				butch_reg[4'h0][31:16] <= din[31:16];
+				butch_reg[4'h0][31:16] <= {11'h0,din[20:17],1'b0};
 			end
 			if (!ewe0l) begin
 				butch_reg[4'h0][15:8] <= butch_reg[4'h0][15:8] & ~{din[15:14],4'b0000,din[9:8]}; // I think this wrong. All these should probably be cleared by reading corresponding registers
-				butch_reg[4'h0][7:0] <= din[7:0];
+				butch_reg[4'h0][7:0] <= {1'b0,din[6:0]};
 				// interrupt control
 			end
-		end else if (aeven) begin
-			butch_reg[ain[5:2]][31:0] <= din[31:0];
 		end else begin
-			butch_reg[ain[5:2]][15:0] <= din[15:0];
+			if (!ewe2l)
+				butch_reg[ain[5:2]][31:16] <= din[31:16];
+			if (!ewe0l)
+				butch_reg[ain[5:2]][15:0] <= din[15:0];
 		end
 		if (ain[5:2]==4'h4) begin  // I2SCTRL
 			// Data-mode BIOS flows use bit 2 as the streaming gate. Only let
@@ -1911,28 +1930,40 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 				splay <= 5'h15;
 			end
 		end
-		if (ds_a) begin
+		if (ds_a && !ewe0l) begin
 			// DSA info came from later spec. Some of these may be wrong/missing/unsupported for the Jag.
 			last_ds <= din[15:0];
 			unhandled <= 1'b1;
-			play_title_pending_rsp <= 1'b0;
+			// A new command replaces an answer that is still on its way.
+			butch_reg[0][12] <= 1'b0;
+			dsa_tx_ms <= 2'h2;
+			dsa_ready <= 1'b0;
+			dsa_ms <= DSA_ANSWER_MS;
+			ds_resp_loop <= 7'h0;
 			title_len_pending_rsp <= 1'b0;
-			toc_read_pending_rsp <= 1'b0;
-			spin_up_pending_rsp <= 1'b0;
-			mode_pending_rsp <= 1'b0;
+			servo_in_resp <= 1'b0;
+			if (servo_in_resp)
+				servo_pending <= 1'b1;
+			if (ds_servo) begin
+				play_title_pending_rsp <= 1'b0;
+				play_seek <= 1'b0;
+				servo_pending <= 1'b0;
+				toc_read_pending_rsp <= 1'b0;
+				spin_up_pending_rsp <= 1'b0;
+			end
 			if (din[15:8]==8'h01) begin  // Play Title
 				unhandled <= 1'b0;
 				abplay <= 1'b0;
 				ab_found_pending_rsp <= 1'b0;
-				butch_reg[0][12] <= 1'b1;
 				ds_resp_idx <= 3'h0;
 				ds_resp_loop <= 7'h0;
 				if (!dsa_disc_ready) begin
 					queue_dsa_error(dsa_presence_error);
 				end else begin
-					butch_reg[0][13] <= 1'b0;
+					dsa_ready <= 1'b0;
 					ds_resp_size <= 3'h0;
 					play_title_pending_rsp <= 1'b1;
+					play_seek <= 1'b1;
 					play_title_pending_track <= (din[6:0] == 7'h00) ? 7'h01 : din[6:0];
 					goto_found_pending_rsp <= 1'b0;
 					scan_goto_pending <= 1'b0;
@@ -1966,11 +1997,11 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h02) begin  // Stop
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
-				butch_reg[0][13] <= !play; // |= 0x2000
-				ds_resp[0] <= 32'h0200;
+				servo_pending <= 1'b1;
+				servo_word <= 16'h0200;
+				seek_ms <= (cd_latency_en && disc_spinning) ? DSA_STOP_MS : 12'h0;
 				ds_resp_idx <= 3'h0;
-				ds_resp_size <= 3'h1;
+				ds_resp_size <= 3'h0;
 				ds_resp_loop <= 7'h0;
 				play <= 1'b0;
 				stop <= play;
@@ -2009,18 +2040,21 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 				pause <= 1'b0;
 				pause_mode_indicator <= 1'b0;
 				spinpause <= 1'b0;
+				if (!dsa_disc_ready) begin
+					servo_pending <= 1'b0;
+					queue_dsa_error(DSA_ERR_FOCUS_NO_DISC);
+				end
 			end
 			if (din[15:8]==8'h03) begin  // Read TOC
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
-				butch_reg[0][13] <= 1'b1; // |= 0x2000
+				dsa_ready <= 1'b1;
 				ds_resp_idx <= 3'h0;
 				ds_resp_size <= 3'h1;
 				ds_resp_loop <= 7'h0;
 				if (!cd_ex) begin
 					queue_dsa_error(DSA_ERR_FOCUS_NO_DISC);
 				end else if (!toc_ready) begin
-					butch_reg[0][13] <= 1'b0;
+					dsa_ready <= 1'b0;
 					ds_resp_size <= 3'h0;
 					toc_read_pending_rsp <= 1'b1;
 					toc_read_pending_session <= din[7:0];
@@ -2082,14 +2116,14 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 					/* end of last track frame */
 					ds_resp[4] <= 32'h2400 | dsa_req_leadout[6:0];
 					ds_resp_size <= 3'h5;
+					if (cd_latency_en)
+						dsa_ms <= DSA_TOC_MS;
 				end
 			end
 			if (din[15:8]==8'h04) begin  // Pause
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
-//				butch_reg[0][13] <= 1'b1; // |= 0x2000
-				updpaus <= 13'h1FFF;
-				ds_resp[0] <= 32'h0141;
+				dsa_ready <= 1'b1;
+				ds_resp[0] <= 32'h0100; // as every "found" measured on a console; manual: 0141
 				ds_resp_idx <= 3'h0;
 				ds_resp_size <= 3'h1;
 				ds_resp_loop <= 7'h0;
@@ -2098,10 +2132,8 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h05) begin  // Pause Release
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
-//				butch_reg[0][13] <= 1'b1; // |= 0x2000
-				updpaus <= 13'h1FFF;
-				ds_resp[0] <= 32'h0142;
+				dsa_ready <= 1'b1;
+				ds_resp[0] <= 32'h0100; // manual: 0142
 				ds_resp_idx <= 3'h0;
 				ds_resp_size <= 3'h1;
 				ds_resp_loop <= 7'h0;
@@ -2112,7 +2144,6 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h09) begin  // Get Title Length
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
 				ds_resp_idx <= 3'h0;
 				ds_resp_loop <= 7'h0;
 				if (!dsa_disc_ready) begin
@@ -2120,7 +2151,7 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 				end else if ((din[6:0] == 7'h00) || (din[6:0] > aud_tracks)) begin
 					queue_dsa_error(DSA_ERR_ILLEGAL_VALUE);
 				end else begin
-					butch_reg[0][13] <= 1'b0;
+					dsa_ready <= 1'b0;
 					ds_resp_size <= 3'h0;
 					cues_addr <= din[6:0];
 					title_len_pending_rsp <= 1'b1;
@@ -2128,8 +2159,7 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h0A) begin  // Open Tray
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
-				butch_reg[0][13] <= 1'b1; // |= 0x2000
+				dsa_ready <= 1'b1;
 				ds_resp[0] <= 32'h0C00;
 				ds_resp_idx <= 3'h0;
 				ds_resp_size <= 3'h1;
@@ -2137,8 +2167,7 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h0B) begin  // Close Tray
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
-				butch_reg[0][13] <= 1'b1; // |= 0x2000
+				dsa_ready <= 1'b1;
 				ds_resp[0] <= 32'h0D00;
 				ds_resp_idx <= 3'h0;
 				ds_resp_size <= 3'h1;
@@ -2146,13 +2175,11 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h0C) begin  // Reserved
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
 				queue_dsa_error(DSA_ERR_ILLEGAL_CMD);
 			end
 			if (din[15:8]==8'h0D) begin  // Get Complete Time
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
-				butch_reg[0][13] <= 1'b1; // |= 0x2000
+				dsa_ready <= 1'b1;
 				ds_resp[0] <= 32'h1400 | cur_aminutes[6:0];
 				ds_resp[1] <= 32'h1500 | cur_aseconds[5:0];
 				ds_resp[2] <= 32'h1600 | cur_aframes[6:0]; // needs to wait for next change
@@ -2162,7 +2189,6 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h10) begin  // 0x10 Goto ABS Min
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
 				ds_resp_idx <= 3'h0;
 				ds_resp_loop <= 7'h0;
 				if (din[6:0] > 7'd99) begin
@@ -2175,7 +2201,6 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h11) begin  // 0x10 Goto ABS Sec
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
 				ds_resp_idx <= 3'h0;
 				ds_resp_loop <= 7'h0;
 				if (din[5:0] > 6'd59) begin
@@ -2190,7 +2215,6 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 				unhandled <= 1'b0;
 				abplay <= 1'b0;
 				ab_found_pending_rsp <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
 				ds_resp_idx <= 3'h0;
 				ds_resp_loop <= 7'h0;
 				if (!dsa_disc_ready) begin
@@ -2204,11 +2228,9 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 					goto_found_pending_rsp <= 1'b0;
 					scan_goto_pending <= 1'b0;
 				end else begin
-//					butch_reg[0][13] <= 1'b1; // |= 0x2000 // too fast - wait for seek time
 //					ds_resp[0] <= 32'h0140; // dsa says 0x140; code is looking for 0x100
 //					ds_resp[0] <= 32'h0100; // too fast - wait for seek time
-					ds_resp[0][10] <= 1'b0; // no errors
-					butch_reg[0][13] <= 1'b0;
+					dsa_ready <= 1'b0;
 					ds_resp_size <= 3'h1;
 					seek_found_pending <= 1'b1;
 					scan_goto_pending <= interactive_scan_context;
@@ -2222,7 +2244,6 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 					sminutes <= goto_minutes;
 					sseconds <= goto_seconds;
 					sframes <= din[6:0];
-					seek_delay_set <= goto_seek_delay_cycles(goto_delta_frames, cd_latency_en);
 					cues_addr <= num_tracks + 7'h1;
 					cuet_addr <= num_tracks + 7'h1;
 					seek <= 8'hFF;
@@ -2232,34 +2253,32 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h14) begin  // Read Long TOC
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
-				butch_reg[0][13] <= 1'b1; // |= 0x2000
+				dsa_ready <= 1'b1;
 				ds_resp_idx <= 3'h0;
 				if (!dsa_disc_ready) begin  // No disc / TOC not ready
 					queue_dsa_error(dsa_presence_error);
 				end else if ((dsa_req_session >= dsa_visible_session_count) || !dsa_req_sess_valid) begin
 					queue_dsa_error(DSA_ERR_ILLEGAL_VALUE);
 				end else begin
-					ds_resp[0] <= 32'h6000;
-					ds_resp[1] <= 32'h6100;
-					ds_resp[2] <= 32'h6200;
-					ds_resp[3] <= 32'h6300;
-					ds_resp[4] <= 32'h6400;
-					ds_resp[5] <= 32'h6500 | dsa_req_session;
-					ds_resp_size <= 3'h6;
-					ds_resp_loop <= (dsa_req_last_track > dsa_req_first_track) ? (dsa_req_last_track - dsa_req_first_track) : 7'h0;
-					dsa_long_toc_session <= dsa_req_session;
+					// The head goes to the lead-in, so playback ends; the next command ends the TOC.
+					clear_dsa_runtime_events();
+					play <= 1'b0;
+					seek <= 8'h0;
+					seek_found_pending <= 1'b0;
+					abplay <= 1'b0;
+					clear_audio_transport();
+					spinpause <= 1'b1;
+					ds_resp_size <= 3'h5;
+					ds_resp_loop <= dsa_req_last_track;
+					dsa_long_toc_first <= dsa_req_first_track;
 					cues_addr <= dsa_req_first_track;
 					updrespa <= 9'h111;//9'h511;// Had meant to use d511 not h511. TODO: Test with d511 or keep h111=d273
 				end
 			end
 			if (din[15:8]==8'h15) begin  // Set Mode
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
-//				butch_reg[0][13] <= 1'b1; // |= 0x2000
-				mode_pending_rsp <= 1'b1;
-				updpaus <= 13'h1FFF;
-//				ds_resp[0] <= 32'h1700 | din[7:0];
+				dsa_ready <= 1'b1;
+				ds_resp[0] <= 32'h1700 | din[7:0];
 				ds_resp_idx <= 3'h0;
 				ds_resp_size <= 3'h1;
 				ds_resp_loop <= 7'h0;
@@ -2273,8 +2292,7 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h16) begin  // Get Last Error
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
-				butch_reg[0][13] <= 1'b1; // |= 0x2000
+				dsa_ready <= 1'b1;
 				ds_resp[0] <= 32'h0400 | dsa_last_error;
 				ds_resp_idx <= 3'h0;
 				ds_resp_size <= 3'h1;
@@ -2282,8 +2300,7 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h17) begin  // Clear Error
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
-				butch_reg[0][13] <= 1'b1; // |= 0x2000
+				dsa_ready <= 1'b1;
 				ds_resp[0] <= 32'h0400;
 				ds_resp_idx <= 3'h0;
 				ds_resp_size <= 3'h1;
@@ -2294,23 +2311,28 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 				unhandled <= 1'b0;
 				abplay <= 1'b0;
 				ab_found_pending_rsp <= 1'b0;
-				butch_reg[0][12] <= 1'b1;
-				butch_reg[0][13] <= 1'b1;
+				dsa_ready <= 1'b1;
 				ds_resp_idx <= 3'h0;
 				ds_resp_size <= 3'h1;
 				ds_resp_loop <= 7'h0;
 				if (!cd_ex) begin
 					queue_dsa_error(DSA_ERR_FOCUS_NO_DISC);
 				end else if (!toc_ready) begin
-					butch_reg[0][13] <= 1'b0;
+					dsa_ready <= 1'b0;
 					ds_resp_size <= 3'h0;
 					spin_up_pending_rsp <= 1'b1;
 					spin_up_pending_session <= din[7:0];
 				end else if (!dsa_spin_req_sess_valid || (dsa_spin_req_first_track == 7'h00)) begin
 					queue_dsa_error(DSA_ERR_ILLEGAL_VALUE);
 				end else begin
-					ds_resp[0] <= 32'h0100;
+					dsa_ready <= 1'b0;
+					ds_resp_size <= 3'h0;
+					servo_pending <= 1'b1;
+					servo_word <= 16'h0100;
+					seek_ms <= cd_latency_en ? DSA_SPIN_MS : 12'h0;
 					clear_dsa_seek_events();
+					seek <= 8'h0;
+					seek_found_pending <= 1'b0;
 					subcode_irq_pending <= 1'b0;
 					frame_irq_pending <= 1'b0;
 					sub_chunk_count <= 8'h0F;
@@ -2335,7 +2357,6 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h20) begin  // Play A Time To B Time Start Min
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
 				clear_dsa_runtime_events();
 				play <= 1'b0;
 				stop <= play;
@@ -2349,7 +2370,6 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h21) begin  // Play A Time To B Time Start Sec
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
 				clear_dsa_runtime_events();
 				play <= 1'b0;
 				stop <= play;
@@ -2363,7 +2383,6 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h22) begin  // Play A Time To B Time Start Frame
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
 				clear_dsa_runtime_events();
 				play <= 1'b0;
 				stop <= play;
@@ -2377,7 +2396,6 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h23) begin  // Play A Time To B Time Stop Min
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
 				clear_dsa_runtime_events();
 				play <= 1'b0;
 				stop <= play;
@@ -2391,7 +2409,6 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h24) begin  // Play A Time To B Time Stop Sec
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
 				clear_dsa_runtime_events();
 				play <= 1'b0;
 				stop <= play;
@@ -2405,7 +2422,6 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h25) begin  // Play A Time To B Time Stop Frame / Commit
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
 				ds_resp_idx <= 3'h0;
 				ds_resp_loop <= 7'h0;
 				if (!dsa_disc_ready) begin
@@ -2425,7 +2441,7 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 					ab_found_pending_rsp <= 1'b0;
 					abplay <= 1'b0;
 				end else begin
-					butch_reg[0][13] <= 1'b0;
+					dsa_ready <= 1'b0;
 					ds_resp_size <= 3'h1;
 					abbframes <= din[6:0];
 					abplay <= 1'b1;
@@ -2445,7 +2461,6 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 					sminutes <= abaminutes;
 					sseconds <= abaseconds;
 					sframes <= abaframes;
-					seek_delay_set <= goto_seek_delay_cycles(ab_start_delta_frames, cd_latency_en);
 					cues_addr <= num_tracks + 7'h1;
 					cuet_addr <= num_tracks + 7'h1;
 					seek <= 8'hFF;
@@ -2456,8 +2471,7 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h26) begin  // Release A Time To B Time
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
-				butch_reg[0][13] <= 1'b1; // |= 0x2000 // too fast - wait for seek time
+				dsa_ready <= 1'b1;
 				ds_resp[0] <= 32'h2600;
 				ds_resp_idx <= 3'h0;
 				ds_resp_size <= 3'h1;
@@ -2468,8 +2482,7 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h30) begin  // Get Disc identifiers - not implemented
 				unhandled <= 1'b1;
-				butch_reg[0][12] <= 1'b1;
-				butch_reg[0][13] <= 1'b1;
+				dsa_ready <= 1'b1;
 				ds_resp_idx <= 3'h0;
 				ds_resp_loop <= 7'h0;
 				if (!dsa_disc_ready) begin
@@ -2485,13 +2498,11 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if ((din[15:8] >= 8'h40) && (din[15:8] <= 8'h44)) begin  // Reserved
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1;
 				queue_dsa_error(DSA_ERR_ILLEGAL_CMD);
 			end
 			if (din[15:8]==8'h50) begin  // Get Disc Status
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
-				butch_reg[0][13] <= 1'b1; // |= 0x2000
+				dsa_ready <= 1'b1;
 				ds_resp[0] <= dsa_disc_status_resp;
 				ds_resp_idx <= 3'h0;
 				ds_resp_size <= 3'h1;
@@ -2499,8 +2510,7 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h51) begin  // Set Volume - not implemented
 				unhandled <= 1'b1;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
-				butch_reg[0][13] <= 1'b1; // |= 0x2000
+				dsa_ready <= 1'b1;
 				ds_resp[0] <= 32'h5100 | din[7:0]; // 0=mute 1-254=fade 255=full
 				ds_resp_idx <= 3'h0;
 				ds_resp_size <= 3'h1;
@@ -2508,8 +2518,7 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h54) begin  // Get Max Session - not implemented
 				unhandled <= 1'b1;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
-				butch_reg[0][13] <= 1'b1; // |= 0x2000
+				dsa_ready <= 1'b1;
 				ds_resp_idx <= 3'h0;
 				ds_resp_size <= 3'h1;
 				ds_resp_loop <= 7'h0;
@@ -2521,8 +2530,7 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h6A) begin  // Clear TOC - not implemented
 				unhandled <= 1'b1;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
-				butch_reg[0][13] <= 1'b1; // |= 0x2000
+				dsa_ready <= 1'b1;
 				ds_resp[0] <= 32'h6A00;
 				ds_resp_idx <= 3'h0;
 				ds_resp_size <= 3'h1;
@@ -2530,10 +2538,9 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if (din[15:8]==8'h70) begin  // Set DAC Mode
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1; // |= 0x1000
 				ds_resp_idx <= 3'h0;
 				ds_resp_loop <= 7'h0;
-				butch_reg[0][13] <= 1'b1; // |= 0x2000
+				dsa_ready <= 1'b1;
 				ds_resp_size <= 3'h1;
 				if (dsa_dac_mode_valid) begin
 					ds_resp[0] <= 32'h7000 | din[7:0];
@@ -2555,7 +2562,6 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			end
 			if ((din[15:8] >= 8'hF0) && (din[15:8] <= 8'hF4)) begin
 				unhandled <= 1'b0;
-				butch_reg[0][12] <= 1'b1;
 				queue_dsa_error(DSA_ERR_ILLEGAL_CMD);
 			end
 			//    0xa0-0xaf User Define (???)
@@ -2570,30 +2576,25 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			//    0xf8-0xf9 Jump Grooves
 		end
 	end
-	if (updpaus != 13'h00) begin
-		updpaus <= updpaus - 13'h1;
-	end
-	if (updpaus == 13'h01) begin
-		if ((ds_resp[0] == 32'h0141) || (ds_resp[0] == 32'h0142) || (mode_pending_rsp)) begin
-			butch_reg[0][13] <= 1'b1; // |= 0x2000
-			if (mode_pending_rsp)
-				ds_resp[0] <= 32'h1700 | mode[7:0];
-				mode_pending_rsp <= 1'b0;
-		end
-	end
-	if (old_doe_ds && !doe_ds && !updresp && (updrespa == 9'h00)) begin
-		ds_resp_idx <= ds_resp_idx + 3'h1;
-		if (ds_resp_size == 3'h0) begin
-			ds_resp_idx <= 3'h0;
-		end else if (ds_resp_size == ds_resp_idx + 3'h1) begin
+	// The drive sends one word at a time and waits until Butch's last one has been read.
+	if (dsa_ready && (dsa_ms == 12'h0) && !butch_reg[0][13] && !updresp && (updrespa == 9'h00) &&
+		!ds_wr && !doe_ds && !old_doe_ds && !doe_dsc && !old_doe_dsc) begin
+		dsa_rx <= ds_resp[ds_resp_idx][15:0];
+		butch_reg[0][13] <= 1'b1;
+		dsa_ms <= DSA_WORD_MS;
+		if (ds_resp[0][15:8] == 8'h02)
+			disc_spinning <= 1'b0;
+		if (ds_resp_idx + 3'h1 < ds_resp_size) begin
+			ds_resp_idx <= ds_resp_idx + 3'h1;
+		end else begin
 			ds_resp_idx <= 3'h0;
 			if (ds_resp_loop != 7'h0) begin
-				ds_resp_loop <= ds_resp_loop - 7'h1;
-				cues_addr <= cues_addr + 7'h1;
+				cues_addr <= (cues_addr == ds_resp_loop) ? dsa_long_toc_first : (cues_addr + 7'h1);
 				updrespa <= 9'h1;
 			end else begin
+				dsa_ready <= 1'b0;
+				servo_in_resp <= 1'b0;
 				ds_resp_size <= 3'h0;
-//				butch_reg[0][13] <= 1'b0; // &= ~0x2000
 			end
 		end
 	end
@@ -2614,8 +2615,6 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 		ds_resp[3][7:0] <= {2'b0,cues_dout[13:8]};
 		ds_resp[4][15:8] <= 8'h64;
 		ds_resp[4][7:0] <= {1'b0,cues_dout[6:0]};
-		ds_resp[5][15:8] <= 8'h65;
-		ds_resp[5][7:0] <= dsa_long_toc_session;
 	end
 	if ((!play || !subq_leadout || cdrommd) && !leadout_title_pending) begin
 		leadout_seen <= 1'b0;
@@ -2629,7 +2628,6 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 		!ds_a &&
 		!updresp &&
 		(updrespa == 9'h00) &&
-		(updpaus == 13'h00) &&
 		!play_title_pending_rsp) begin
 		if (leadout_title_pending) begin
 			leadout_title_pending <= 1'b0;
@@ -2640,9 +2638,8 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 		// SUBDATA reads no longer advance the chunk stream. Transport cadence owns
 		// `subidx` and the emitted low-byte chunk tag.
 	end
-	if (old_doe_dsc && !doe_dsc) begin
-		butch_reg[0][12] <= 1'b0;
-		butch_reg[0][13] <= ((ds_resp_size == 3'h0) || (ds_resp_size == 3'h1)) ? 1'b0 : 1'b1;
+	if ((old_doe_dsc && !doe_dsc) || (old_doe_ds && !doe_ds)) begin
+		butch_reg[0][13:12] <= 2'b00;
 	end
 	if (doe_dsc && (!ewe0l || !ewe2l)) begin
 		butch_reg[0][12] <= 1'b0;
@@ -2695,7 +2692,8 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			recrc <= 1'b1;
 		end
 	end
-	if (fifo_inc && (!doe_fif || eoe0l || (old_fif_a1 != fif_a1))) begin // if a1!= then swapping 24/28
+	// Every bus read takes an entry, so a 16-bit master loses half of each.
+	if (fifo_inc && (!doe_fif || (old_fif_a1 != fif_a1))) begin // if a1!= then swapping 24/28
 		fifo_inc <= 1'b0; // will stay 1 if swapping 24/28 below
 		if (i2s_rfifopos != i2s_wfifopos) begin
 			i2s_rfifopos <= i2s_rfifopos + 5'h1;
@@ -2703,7 +2701,7 @@ hackwait <= (seek_count==4'h1) || (seek_count==4'h4);
 			errflow <= 1'b1;
 		end
 	end
-	if (doe_fif && !eoe0l) begin
+	if (doe_fif) begin
 		fifo_inc <= 1'b1;
 	end
 	butch_reg[4][4] <= i2s_rfifopos != i2s_wfifopos;//0x10;

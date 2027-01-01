@@ -15,6 +15,13 @@ module _rd64x32
 	input						sys_clk
 );
 
+// Both ports can write one register in the same clock, when a result arrives beside a later move (hardware
+// bug 13). The chip stores a mix: the low bits from port B, the rest from port A. LOW is tuned, measured on
+// consoles; it differs between chips.
+parameter LOW = 13;
+wire clash = (aa == ab) & ~nwea & ~nweb;
+wire [31:0] db_mix = {clash ? da[31:LOW] : db[31:LOW], db[LOW-1:0]};
+
 `ifdef SIMULATION
 
 reg	[31:0]	r_qa;
@@ -32,7 +39,7 @@ begin
 	end
 	if (clkb) begin
 		if (~nweb) begin
-			ram_blk[ab][31:0] <= db;
+			ram_blk[ab][31:0] <= db_mix;
 			//$display("GPU REG WR-B $%x #%x", ab, db);
 		end
 		//GE r_qb <= ram_blk[ab][31:0];
@@ -70,7 +77,7 @@ end
 				.address_a (aa),
 				.address_b (ab),
 				.data_a (da),
-				.data_b (db),
+				.data_b (db_mix),
 				.q_a (r_qa),
 				.q_b (r_qb),
 				.aclr0 (1'b0),

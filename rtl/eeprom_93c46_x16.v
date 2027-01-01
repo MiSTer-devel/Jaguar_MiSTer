@@ -39,6 +39,9 @@ reg [9:0]   wraddr = 10'd0;
 reg [15:0]  wrdata = 16'hFFFF;
 reg         wrloop = 1'b0;
 reg         bram_wr_r = 1'b0;
+reg         done = 1'b0;      // the command is complete or refused; the rest is ignored until CS goes low
+reg         ready = 1'b0;     // a write has finished and no new command has begun
+reg         reselected = 1'b0; // CS has been low since the last write began
 
 wire [5:0]  irhi = ee_type ? ir[12:7] : ir[8:3];
 wire [9:0]  ir_addr = ee_type ? ir[9:0] : {4'h0, ir[5:0]};
@@ -48,7 +51,8 @@ wire        erase_op = (irhi[3:2] == 2'b11) || (irhi[3:0] == 4'b0010);
 wire        wr_last_addr = ee_type ? (wraddr == 10'h3FF) : (wraddr[5:0] == 6'h3F);
 
 assign dout = r_dout;
-assign dout_oe = cs && resetl;
+// DO is open except while sending data, and after a write, where it shows busy or ready once CS has been low.
+assign dout_oe = cs && resetl && (status == EE93_FETCH || status == EE93_READ || (reselected && (status[2] || ready)));
 assign bram_addr = status[2] ? wraddr :
 				   (status == EE93_FETCH || status == EE93_READ) ? rdaddr :
 				   ir_addr_next;
@@ -58,6 +62,9 @@ assign bram_wr = bram_wr_r;
 always @(posedge sys_clk) begin
 	sk_prev <= sk;
 	bram_wr_r <= 1'b0;
+	if (!cs) begin
+		reselected <= 1'b1;
+	end
 
 	if (!resetl) begin
 		status <= EE93_IDLE;
@@ -72,6 +79,9 @@ always @(posedge sys_clk) begin
 		write_enable <= 1'b0;
 		ee_type <= 1'b0;
 		detect <= autosize;
+		done <= 1'b0;
+		ready <= 1'b0;
+		reselected <= 1'b0;
 	end else if (status == EE93_FETCH) begin
 		dr <= bram_q;
 		r_dout <= 1'b0;
@@ -122,11 +132,14 @@ always @(posedge sys_clk) begin
 
 			EE93_WR_END: begin
 				r_dout <= 1'b1;
+				done <= 1'b1;
+				ready <= write_enable;
 				status <= EE93_IDLE;
 			end
 		endcase
 	end else if (!cs) begin
 		status <= EE93_IDLE;
+		done <= 1'b0;
 		cnt <= 4'd0;
 		ir <= 13'd0;
 		dr <= 16'd0;
@@ -146,7 +159,10 @@ always @(posedge sys_clk) begin
 			end
 		end
 	end else if (~sk_prev & sk) begin
-		if (status == EE93_IDLE) begin
+		if (status == EE93_IDLE && !done) begin
+			if (din) begin
+				ready <= 1'b0;
+			end
 			if (ir[9]) begin
 				detect <= 1'b0;
 			end
@@ -157,13 +173,18 @@ always @(posedge sys_clk) begin
 					status <= EE93_FETCH;
 				end else if (irhi[3:0] == 4'b0011) begin
 					write_enable <= 1'b1;
+					done <= 1'b1;
 				end else if (erase_op) begin
 					status <= write_enable ? EE93_WR_BEGIN : EE93_IDLE;
+					reselected <= 1'b0;
+					done <= !write_enable;
 				end else if (write_data_op) begin
 					status <= write_enable ? EE93_DATA : EE93_IDLE;
+					done <= !write_enable;
 				end else if (irhi[3:0] == 4'b0000) begin
 					write_enable <= 1'b0;
 					status <= EE93_IDLE;
+					done <= 1'b1;
 				end
 			end
 		end else if (status == EE93_DATA) begin
@@ -172,6 +193,7 @@ always @(posedge sys_clk) begin
 			cnt <= cnt + 4'd1;
 			if (cnt == 4'd15) begin
 				status <= EE93_WR_BEGIN;
+				reselected <= 1'b0;
 				cnt <= 4'd0;
 			end
 		end else if (status == EE93_READ) begin
@@ -182,6 +204,7 @@ always @(posedge sys_clk) begin
 	end else if (!sk && !hintw && detect && ir[8]) begin
 		ee_type <= 1'b1;
 		detect <= 1'b0;
+		done <= 1'b0;
 		status <= EE93_IDLE;
 	end
 end

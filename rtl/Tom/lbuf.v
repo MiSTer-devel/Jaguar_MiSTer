@@ -565,16 +565,28 @@ assign bgwa = bgw & aactive;
 // LBUF.NET (244) - bgwb : an2u
 assign bgwb = bgw & bactive;
 
+// A write to the buffer on display or being drawn has no driver here: the RAM stores what its bus carried last.
+reg [15:0] lbadl_held = 16'h0;
+reg [15:0] lbadh_held = 16'h0;
+reg [15:0] lbbdl_held = 16'h0;
+reg [15:0] lbbdh_held = 16'h0;
+always @(posedge sys_clk) begin
+	lbadl_held <= lbadl;
+	lbadh_held <= lbadh;
+	lbbdl_held <= lbbdl;
+	lbbdh_held <= lbbdh;
+end
+
 // --- Compiler-generated local PE for BUS lbadl<0>
-assign lbadl[15:0] = ((lbadl_wdil_oe) ? lbadl_wdil_out[15:0] : 16'h0000 ) | ((lbadl_ab616a_oe) ? lbadl_ab616a_out[15:0] : 16'h0000 ) | ((lbadl_bgc_oe) ? lbadl_bgc_out[15:0] : 16'h0000);
+assign lbadl[15:0] = ((lbadl_wdil_oe) ? lbadl_wdil_out[15:0] : 16'h0000 ) | ((lbadl_ab616a_oe) ? lbadl_ab616a_out[15:0] : 16'h0000 ) | ((lbadl_bgc_oe) ? lbadl_bgc_out[15:0] : 16'h0000) | ((lbadl_wdil_oe | lbadl_ab616a_oe | lbadl_bgc_oe) ? 16'h0000 : lbadl_held[15:0]);
 
 // --- Compiler-generated local PE for BUS lbadh<0>
-assign lbadh[15:0] = ((lbadh_wdih_oe) ? lbadh_wdih_out[15:0] : 16'h0000 ) | ((lbadh_ab616a_oe) ? lbadh_ab616a_out[15:0] : 16'h0000 ) | ((lbadh_bgc_oe) ? lbadh_bgc_out[15:0] : 16'h0000);
+assign lbadh[15:0] = ((lbadh_wdih_oe) ? lbadh_wdih_out[15:0] : 16'h0000 ) | ((lbadh_ab616a_oe) ? lbadh_ab616a_out[15:0] : 16'h0000 ) | ((lbadh_bgc_oe) ? lbadh_bgc_out[15:0] : 16'h0000) | ((lbadh_wdih_oe | lbadh_ab616a_oe | lbadh_bgc_oe) ? 16'h0000 : lbadh_held[15:0]);
 
 // --- Compiler-generated local PE for BUS lbbdl<0>
-assign lbbdl[15:0] = ((lbbdl_wdil_oe) ? lbbdl_wdil_out[15:0] : 16'h0000 ) | ((lbbdl_ab616a_oe) ? lbbdl_ab616a_out[15:0] : 16'h0000 ) | ((lbbdl_bgc_oe) ? lbbdl_bgc_out[15:0] : 16'h0000);
+assign lbbdl[15:0] = ((lbbdl_wdil_oe) ? lbbdl_wdil_out[15:0] : 16'h0000 ) | ((lbbdl_ab616a_oe) ? lbbdl_ab616a_out[15:0] : 16'h0000 ) | ((lbbdl_bgc_oe) ? lbbdl_bgc_out[15:0] : 16'h0000) | ((lbbdl_wdil_oe | lbbdl_ab616a_oe | lbbdl_bgc_oe) ? 16'h0000 : lbbdl_held[15:0]);
 
 // --- Compiler-generated local PE for BUS lbbdh<0>
-assign lbbdh[15:0] = ((lbbdh_wdih_oe) ? lbbdh_wdih_out[15:0] : 16'h0000 ) | ((lbbdh_ab616a_oe) ? lbbdh_ab616a_out[15:0] : 16'h0000 ) | ((lbbdh_bgc_oe) ? lbbdh_bgc_out[15:0] : 16'h0000);
+assign lbbdh[15:0] = ((lbbdh_wdih_oe) ? lbbdh_wdih_out[15:0] : 16'h0000 ) | ((lbbdh_ab616a_oe) ? lbbdh_ab616a_out[15:0] : 16'h0000 ) | ((lbbdh_bgc_oe) ? lbbdh_bgc_out[15:0] : 16'h0000) | ((lbbdh_wdih_oe | lbbdh_ab616a_oe | lbbdh_bgc_oe) ? 16'h0000 : lbbdh_held[15:0]);
 
 endmodule

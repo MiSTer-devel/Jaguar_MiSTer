@@ -19,6 +19,9 @@ module jaguar #(
 //	output              dram_go,
 	output              dram_go_rd,
 	output reg          dram_rd_hi,  // with dram_go_rd: only data bits 63:32 are wanted
+	output reg          dram_rd_all, // with dram_go_rd: data bits of both halves are wanted
+	input               dram_late_en, // dram_late is dram_q[63:32] of such a read, a clock early
+	input       [31:0]  dram_late,
 	output              dram_rw,
 	output      [23:0]  dram_addr,
 	output      [7:0]   dram_be,
@@ -114,8 +117,10 @@ module jaguar #(
 	input       [63:0]  cdg_in,
 	input               force_music_cd,
 	input               cd_en,
+	input               cart_ee_en,  // a cartridge is in the slot
 	input               cd_ex,
 	input               cd_latency_en,
+	output              cd_swap,
 	output              b_override,
 	input               dohacks,
 	output              xvclk_o,
@@ -182,7 +187,10 @@ assign dram_addr[23:0] = xa_in[23:0];
 assign dram_be[7:0] = we[7:0];
 assign dram_startwep = startwep;
 wire [7:0] bmp_next;
-always @(posedge sys_clk) if (ce_26_6_p2) dram_rd_hi <= |bmp_next[7:4] && ~|bmp_next[3:0];
+always @(posedge sys_clk) if (ce_26_6_p2) begin
+	dram_rd_hi  <= |bmp_next[7:4] && ~|bmp_next[3:0];
+	dram_rd_all <= |bmp_next[7:4] && |bmp_next[3:0];
+end
 
 //wire os_rom_ce_n;
 wire os_rom_oe_n;
@@ -1312,7 +1320,7 @@ assign joy_bus_oe = (~j_xjoy_in[0] | ~j_xjoy_in[1]);
 // EEPROM INTERFACE
 assign cart_ee_cs = j_xgpiol_in[1];
 assign cart_ee_sk = j_xgpiol_in[0];
-wire cart_ee_gpio0_wr = e_dbus_we & ~j_xgpiol_in[0];
+wire cart_ee_gpio0 = ~xexpl & ~j_xgpiol_in[0];
 reg cart_ee_di_latched = 1'b0;
 assign cart_ee_di = cart_ee_di_latched;
 // The CD-side 93C46 DO pin is pulled down on the board when the device is deselected.
@@ -1321,11 +1329,11 @@ assign cd_ee_cs = b_ee_cs;
 assign cd_ee_sk = b_ee_sk;
 assign cd_ee_di = b_ee_din;
 
-// DI is only valid on the external bus during a GPIO_0 write cycle.
+// DI is bit 0 of the external bus. On a GPIO_0 read nothing drives it and the pull-up makes it 1.
 always @(posedge sys_clk) begin
 	if (!xresetl) begin
 		cart_ee_di_latched <= 1'b0;
-	end else if (cart_ee_gpio0_wr) begin
+	end else if (cart_ee_gpio0) begin
 		cart_ee_di_latched <= e_dbus[0];
 	end
 end
@@ -1343,7 +1351,7 @@ eeprom_93c46_x16 cart_eeprom_inst
 	.resetl  (xresetl),
 	.autosize(auto_eeprom),
 	.hintw   (xwel[0]),
-	.cs      (cart_ee_cs || cd_en),
+	.cs      (cart_ee_cs && cart_ee_en),
 	.sk      (cart_ee_sk),
 	.din     (cart_ee_di),
 	.dout    (cart_ee_do),
@@ -1478,6 +1486,8 @@ _tom tom_inst
 	.we              (we[7:0]),
 	.startwep        (startwep),
 	.bmp_next        (bmp_next[7:0]),
+	.late_en         (dram_late_en & dram_oe[2]),
+	.late            (dram_late[31:0]),
 	.startwe         (startwe),
 	.atp             (dram_addrp[10:3]),
 	.vintbugfix      (vintbugfix),
@@ -1598,7 +1608,7 @@ wire b_xws_out = i2s_wired_override ? ext_ws_s[1] : b_ws;
 wire b_eint;
 wire [31:0] cart_qt = b_doe ? b_dout : cart_q;
 
-assign j_xi2srxd = i2s_wired_override ? ext_rxd_s[1] : b_i2srxd;
+assign j_xi2srxd = i2s_wired_override ? ext_rxd_s[1] : cd_en ? b_i2srxd : 1'b1; // Pulled up on the board.
 
 _butch butch_inst
 (
@@ -1608,6 +1618,7 @@ _butch butch_inst
 	.cd_en           (cd_en),
 	.cd_ex           (cd_ex),
 	.cd_latency_en   (cd_latency_en),
+	.cd_swap         (cd_swap),
 	.eoe0l           (b_eoe0l),
 	.eoe1l           (b_eoe1l),
 	.ewe0l           (b_ewe0l),
@@ -1656,7 +1667,7 @@ wire hackbus1;
 wire hackbus2;
 // Motorola 68000
 wire fx68k_reset_pull, fx68k_halt_pull;
-assign fx68k_halt      = ~fx68k_halt_pull & fx68k_rst;
+assign fx68k_halt      = ~fx68k_halt_pull & j_xresetl & xresetl; // Own resistor: the RESET instruction does not halt the CPU.
 assign fx68k_rst       = ~fx68k_reset_pull & j_xresetl & xresetl;
 assign fx68k_dtack_n   = xdtackl;               // Should be able to just use xdtackl directly now, as the Bus Request signals are hooked up to FX68K.
 assign fx68k_vpa_n     = 1'b1;                  // The real Jag has VPA_N on the 68K tied High, which means it's NOT using auto-vector for the interrupt. ElectronAsh.

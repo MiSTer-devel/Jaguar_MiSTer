@@ -286,8 +286,8 @@ assign float4 = ~(float1 | float2 | float3);
 assign floaten = ~(oet & intdev);
 
 // IODEC.NET (108) - float5 : nd2
-// Undecoded internal reads keep MEMCON1 on dr, as the floating bus does on the chip
-assign float5 = ~float4;
+// MEMCON1 is on dr between reads. In an undecoded read dr floats and keeps it (dr_held in tom.v).
+assign float5 = ~(float4 & floaten);
 
 // IODEC.NET (109) - memc1r : nd2x3
 assign memc1r = ~(notmemc1 & float5);

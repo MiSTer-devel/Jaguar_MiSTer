@@ -68,6 +68,9 @@ module sdram
 	output reg        ch1_ready,
 	input             ch1_64,
 	input             ch1_hi,      // with ch1_act, ch1_reqr and ch1_64: bits 63:32 before 31:0
+	input             ch1_all,     // with ch1_reqr and ch1_64: both halves are wanted
+	output reg        ch1_late_en, // ch1_late is ch1_dout[63:32] a clock early
+	output     [31:0] ch1_late,
 
 	input      [23:1] ch2_addr,    // 24 bit address for 8bit mode. addr[0] = 0 for 16bit mode for correct operations.
 	input             ch2_addr_ext,// Use top of SDRAM if chip is 64MB (ignored if 32MB)
@@ -149,11 +152,12 @@ localparam STATE_PRE2    = 17;
 reg [15:0] dq_reg;
 
 // With ch1_64 the two halves arrive one after the other. The half TOM's 32-bit readers want comes first, as
-// early as from two chips. The last word is passed on while it is being stored, which 64-bit readers need.
+// early as from two chips. Of a 64-bit read the second half is also offered on ch1_late, straight from the
+// input register, because ch1_dout has it too late.
 reg [31:0] ch1_first, ch1_second;
-reg        ch1_swap;
-wire [31:0] ch1_last = {ch1_second[31:16], data_ready_delay1[0] ? dq_reg : ch1_second[15:0]};
-assign ch1_dout = ch1_swap ? {ch1_first, ch1_last} : {ch1_last, ch1_first};
+reg        ch1_swap, ch1_whole;
+assign ch1_dout = ch1_swap ? {ch1_first, ch1_second} : {ch1_second, ch1_first};
+assign ch1_late = {ch1_second[31:16], dq_reg};
 //reg [31:0] ch1_dout_;
 //assign ch1_dout[31:0] = {ch1_dout_[31:16],data_ready_delay1[0] ? dq_reg[15:0] : ch1_dout_[15:0]};
 
@@ -165,7 +169,7 @@ always @(posedge clk) begin
 	reg  [4:0] state = STATE_STARTUP;
 	reg  [7:0] saved_mask;
 	reg [10:3] saved_addr;
-	reg        saved_hi;
+	reg        saved_hi, saved_all;
 	reg        act_hi, act_swap;
 
 	reg [15:0] ch2_data;
@@ -196,6 +200,7 @@ always @(posedge clk) begin
 	data_ready_delay2 <= data_ready_delay2>>1;
 
 	dq_reg <= SDRAM_DQ;
+	ch1_late_en <= data_ready_delay1[1] && ch1_whole;
 
 	// MSB Byte is read/written FIRST now. ElectronAsh.
 	if(data_ready_delay1[3]) ch1_first[31:16] <= dq_reg;
@@ -225,6 +230,7 @@ always @(posedge clk) begin
 	if (ch1_reqr) begin
 		saved_addr <= ch1_addr;
 		saved_hi <= ch1_hi;
+		saved_all <= ch1_all;
 	end
 	if (ch1_act) act_hi <= ch1_hi;
 	ch3_ready <= 0;
@@ -365,6 +371,7 @@ always @(posedge clk) begin
 				data_ready_delay1[CAS_LATENCY+BURST_LENGTH+2] <= 1;
 				saved_addr <= ch1_reqr?ch1_addr[10:3]:saved_addr[10:3];
 				ch1_swap   <= ch1_64 && (ch1_reqr?ch1_hi:saved_hi);
+				ch1_whole  <= ch1_64 && (ch1_reqr?ch1_all:saved_all);
 				saved_wr   <= 0;
 				ch1_rqr <= 0;
 				ch     <= 0;
