@@ -12,13 +12,11 @@ module _add16sat
 	input hicinh
 );
 wire eightbit_n;
-wire hicinh_n;
 wire [7:0] q0;
 wire [15:0] q1;
-wire [15:8] q2;
+wire [11:8] q2;
 wire [15:12] q3;
-wire carryt;
-wire [3:0] carry;
+wire [1:0] carry;
 wire btop;
 wire ctop;
 wire ctopb;
@@ -29,32 +27,26 @@ wire hisaturate;
 // ADDARRAY.NET (125) - eightbit\ : iv
 assign eightbit_n = ~eightbit;
 
-// ADDARRAY.NET (130) - hicinh\ : iv
-//assign hicinh_n = ~hicinh;
-
-// ADDARRAY.NET (132) - add0 : add4
-// ADDARRAY.NET (133) - add1 : add4
+// ADDARRAY.NET (148) - add0 : fa4cs
+// ADDARRAY.NET (151) - add1 : fa4cs
+// ADDARRAY.NET (154) - add2 : fa4cs
+// ADDARRAY.NET (157) - add3 : fa4cs
+// ADDARRAY.NET (160) - addcg : cg4
+// ADDARRAY.NET (162) - cin\[2] : or2
+// ADDARRAY.NET (163) - cin\[3] : or2
+// The chip adds four bits at a time, and cg4 looks ahead to give each group the carry of all bits below it.
+// Eight bit mode holds back only the carry into bits 11-8. The one into bits 15-12 still counts the low
+// byte, e.g. 0FF0 + 0020 carries into bit 12, unless hicinh holds it back too.
 // Expand addition by one bit with cin to avoid 3 argument add
 // Use seperate adders for each case to avoid stacking adds
 wire z0,z1;
 assign {carry[0],q0[7:0],z0} = {1'b0,a[7:0],cin} + {b[7:0],cin};
 assign {carry[1],q1[15:0],z1} = {1'b0,a[15:0],cin} + {b[15:0],cin};
-//assign {carry[0],q[7:0]} = {1'b0,a[7:0]} + b[7:0] + cin;
+assign q2[11:8] = a[11:8] + b[11:8];
+assign q3[15:12] = a[15:12] + b[15:12];
 
-// ADDARRAY.NET (136) - carry[1] : an2
-//assign carry[1] = eightbit_n & carry[0];
-
-// ADDARRAY.NET (138) - add2 : add4
-assign {carry[2],q2[15:8]} = {1'b0,a[15:8]} + b[15:8];
-//assign {carry[2],q[11:8]} = {1'b0,a[11:8]} + b[11:8] + carry[1];
-
-// ADDARRAY.NET (141) - carry[3] : an2
-//assign carry[3] = hicinh_n & carry[2];
-
-// ADDARRAY.NET (143) - add3 : add4
-assign {carry[3],q3[15:12]} = {1'b0,a[15:12]} + b[15:12];
-//assign {co,q[15:12]} = {1'b0,a[15:12]} + b[15:12] + carry[3];
-assign co = hicinh ? carry[3] : eightbit ? carry[2] : carry[1];
+// ADDARRAY.NET (166) - co : aor1
+assign co = carry[1];
 
 // ADDARRAY.NET (207) - btop : mx2
 assign btop = (eightbit) ? b[7] : b[15];
@@ -80,7 +72,7 @@ assign hisaturate = eightbit_n & saturate;
 assign r[7:0] = (saturate) ? {8{ctopb}} : q0[7:0];
 
 // ADDARRAY.NET (224) - r[8-15] : mx2p
-assign r[15:12] = (hisaturate) ? {4{ctopb}} : hicinh ? {q3[15:12]} : eightbit ? q2[15:12] : q1[15:12];
+assign r[15:12] = (hisaturate) ? {4{ctopb}} : hicinh ? q3[15:12] : q1[15:12];
 assign r[11:8] = (hisaturate) ? {4{ctopb}} : eightbit ? q2[11:8] : q1[11:8];
 
 endmodule
