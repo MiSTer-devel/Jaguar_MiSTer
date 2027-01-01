@@ -689,12 +689,15 @@ assign address_oe = gateway_addr_oe | blit_addr_oe;
 
 // --- Compiler-generated local PE for BUS gpu_data<0>
 // Ternaries/muxes are better than stacking ors; assumes no bus conflicts
+// Reads nobody answers, e.g. of a write-only register, return what the bus last carried.
+reg [31:0] gpu_data_held = 32'h0;
+always @(posedge sys_clk) if (gpu_data_oe) gpu_data_held <= gpu_data_out;
 assign gpu_data_out[31:0] = gpu_data_ins_exec_oe ? gpu_data_ins_exec_out[31:0]:
                            gpu_data_divider_oe ? gpu_data_divider_out[31:0] :
                            gpu_data_mem_oe ? gpu_data_mem_out[31:0] :
                            gpu_data_ram_oe ? gpu_data_ram_out[31:0] :
                            gpu_data_gateway_oe ? gpu_data_gateway_out[31:0] :
-                           (gpu_dout_oe ? gpu_dout_out[31:0] :32'h0);
+                           (gpu_dout_oe ? gpu_dout_out[31:0] : gpu_data_held[31:0]);
 assign gpu_data_oe = gpu_data_ins_exec_oe | gpu_data_divider_oe | gpu_data_mem_oe | gpu_data_ram_oe | gpu_data_gateway_oe | gpu_dout_oe;
 
 // --- Compiler-generated local PE for BUS gpu_dout[0]

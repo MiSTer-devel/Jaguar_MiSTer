@@ -1095,7 +1095,7 @@ module m68kcpu
 	reg o_e;
 	reg o_bg;
 
-	assign E_CLK = o_e;
+	assign E_CLK = ~o_e;
 	assign BG = o_bg;
 
 	wire clk1 = ~CLK;
@@ -4856,7 +4856,7 @@ module m68kcpu
 				(w682 & (w569 & 15'h03b9) != 15'h0) |
 				(w683 & (w569 & 15'h0379) != 15'h0));
 
-			w706 <= ~(w686 & (w569 & 15'h0480) != 15'h0);
+			w706 <= ~(w684 & (w569 & 15'h0480) != 15'h0);
 
 			w707 <= ~(w681 & (w569 & 15'h07bf) != 15'h0);
 
@@ -5824,7 +5824,7 @@ module m68kcpu
 		(w87 ? ~r2 : 16'h0) |
 		(w101 ? ~r3 : 16'h0) |
 		(w94 ? ~w109 : 16'h0) |
-		(w79 ? w107 : 16'h0) |
+		(w79 ? ~w107 : 16'h0) |
 		(w123 ? 16'hffff : 16'h0));
 
 	assign b1_pulldown[3] = w106 ? b1_mem[2] : (
@@ -5849,7 +5849,7 @@ module m68kcpu
 		(w87 ? r2 : 16'h0) |
 		(w101 ? r3 : 16'h0) |
 		(w94 ? w109 : 16'h0) |
-		(w79 ? ~w107 : 16'h0) |
+		(w79 ? w107 : 16'h0) |
 		(w126 ? 16'hffff : 16'h0));
 
 	assign b2_pulldown[0] = c6 ? b2_mem[1] : (
@@ -5884,7 +5884,7 @@ module m68kcpu
 
 	assign b2_pulldown[2] = c6 ? b2_mem[3] : (
 		(w152 ? ~w147 : 16'h0) |
-		(w163 ? w158 : 16'h0) |
+		(w163 ? ~w158 : 16'h0) |
 		(w155 ? ~r4 : 16'h0) |
 		(w179 ? ~r5 : 16'h0) |
 		(w239 ? ~r6[0] : 16'h0) |
@@ -5900,7 +5900,7 @@ module m68kcpu
 
 	assign b2_pulldown[3] = c6 ? b2_mem[2] : (
 		(w152 ? w147 : 16'h0) |
-		(w163 ? ~w158 : 16'h0) |
+		(w163 ? w158 : 16'h0) |
 		(w155 ? r4 : 16'h0) |
 		(w179 ? r5 : 16'h0) |
 		(w239 ? r6[0] : 16'h0) |

@@ -97,6 +97,7 @@ module _mem
 	output d3b,
 	output [7:0] we_,
 	output startwep,
+	output [7:0] bmp_next,
 	output startwe_out,
 	output startcas_out,
 	input turbo
@@ -417,6 +418,7 @@ _memwidth mw_inst
 	.lastcycle /* OUT */ (lastcycle),
 	.lastc /* OUT */ (lastc),
 	.bm /* OUT */ (bm[7:0]),
+	.bmp_next /* OUT */ (bmp_next[7:0]),
 	.sys_clk(sys_clk) // Generated
 );
 

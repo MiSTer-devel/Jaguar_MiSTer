@@ -155,10 +155,10 @@ initial begin
 	rom_blk['h89] <= 8'hD6;
 	rom_blk['h8A] <= 8'hB5;
 	rom_blk['h8B] <= 8'h94;
-	rom_blk['h8C] <= 8'h0F;
+	rom_blk['h8C] <= 8'h73;
 	rom_blk['h8D] <= 8'h52;
 	rom_blk['h8E] <= 8'h31;
-	rom_blk['h8F] <= 8'h07;
+	rom_blk['h8F] <= 8'h11;
 	rom_blk['h90] <= 8'hFF;
 	rom_blk['h91] <= 8'hFF;
 	rom_blk['h92] <= 8'hFF;

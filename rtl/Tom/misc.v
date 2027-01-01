@@ -171,7 +171,7 @@ always @(posedge sys_clk)
 always @(negedge sys_clk) // /!\
 `endif
 begin///////check this; timing critical
-	if (vint & ~vclr) begin
+	if (vint) begin // set wins over clear in this latch
 		lvint <= 1'b1;
 	end else if (vclr) begin
 		lvint <= 1'b0;

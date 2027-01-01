@@ -641,13 +641,17 @@ assign gpu_data_in[31:16] = gpu_data_out[31:16];
 
 
 // --- Compiler-generated local PE for BUS gpu_data<0>
+// Reads nobody answers, e.g. of a write-only register, return what the bus last carried.
+reg [31:0] gpu_data_held = 32'h0;
+always @(posedge sys_clk) if (gpu_data_oe) gpu_data_held <= gpu_data_out;
 assign gpu_data_out[31:0] = (gpu_data_ins_oe ? gpu_data_ins_out[31:0] : 32'h0)
                           | (gpu_data_arith_oe ? gpu_data_arith_out[31:0] : 32'h0)
                           | (gpu_data_div_oe ? gpu_data_div_out[31:0] : 32'h0)
                           | (gpu_data_mem_oe ? gpu_data_mem_out[31:0] : 32'h0)
                           | (gpu_data_ram_oe ? gpu_data_ram_out[31:0] : 32'h0)
                           | (gpu_data_gate_oe ? gpu_data_gate_out[31:0] : 32'h0)
-                          | (gpu_data_bits_oe ? gpu_data_bits_out[31:0] : 32'h0);
+                          | (gpu_data_bits_oe ? gpu_data_bits_out[31:0] : 32'h0)
+                          | (gpu_data_oe ? 32'h0 : gpu_data_held[31:0]);
 assign gpu_data_oe = gpu_data_ins_oe | gpu_data_arith_oe | gpu_data_div_oe | gpu_data_mem_oe | gpu_data_ram_oe | gpu_data_gate_oe | gpu_data_bits_oe;
 
 wire gpu_dout_2_0_oe;

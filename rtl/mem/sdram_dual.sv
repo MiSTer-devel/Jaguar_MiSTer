@@ -67,6 +67,7 @@ module sdram
 	input      [7:0]  ch1_be,      // Byte enable (bits) for burst writes. TODO
 	output reg        ch1_ready,
 	input             ch1_64,
+	input             ch1_hi,      // with ch1_act, ch1_reqr and ch1_64: bits 63:32 before 31:0
 
 	input      [23:1] ch2_addr,    // 24 bit address for 8bit mode. addr[0] = 0 for 16bit mode for correct operations.
 	input             ch2_addr_ext,// Use top of SDRAM if chip is 64MB (ignored if 32MB)
@@ -146,6 +147,13 @@ localparam STATE_PRE2    = 17;
 
 (*noprune*) reg [CAS_LATENCY+BURST_LENGTH+2:0] data_ready_delay1, data_ready_delay2;
 reg [15:0] dq_reg;
+
+// With ch1_64 the two halves arrive one after the other. The half TOM's 32-bit readers want comes first, as
+// early as from two chips. The last word is passed on while it is being stored, which 64-bit readers need.
+reg [31:0] ch1_first, ch1_second;
+reg        ch1_swap;
+wire [31:0] ch1_last = {ch1_second[31:16], data_ready_delay1[0] ? dq_reg : ch1_second[15:0]};
+assign ch1_dout = ch1_swap ? {ch1_first, ch1_last} : {ch1_last, ch1_first};
 //reg [31:0] ch1_dout_;
 //assign ch1_dout[31:0] = {ch1_dout_[31:16],data_ready_delay1[0] ? dq_reg[15:0] : ch1_dout_[15:0]};
 
@@ -157,6 +165,8 @@ always @(posedge clk) begin
 	reg  [4:0] state = STATE_STARTUP;
 	reg  [7:0] saved_mask;
 	reg [10:3] saved_addr;
+	reg        saved_hi;
+	reg        act_hi, act_swap;
 
 	reg [15:0] ch2_data;
 	reg [23:1] ch2_add;
@@ -188,10 +198,10 @@ always @(posedge clk) begin
 	dq_reg <= SDRAM_DQ;
 
 	// MSB Byte is read/written FIRST now. ElectronAsh.
-	if(data_ready_delay1[3]) ch1_dout[31:16] <= dq_reg;
-	if(data_ready_delay1[2]) ch1_dout[15:00] <= dq_reg;
-	if(data_ready_delay1[1]) ch1_dout[63:48] <= dq_reg;
-	if(data_ready_delay1[0]) ch1_dout[47:32] <= dq_reg;
+	if(data_ready_delay1[3]) ch1_first[31:16] <= dq_reg;
+	if(data_ready_delay1[2]) ch1_first[15:0] <= dq_reg;
+	if(data_ready_delay1[1]) ch1_second[31:16] <= dq_reg;
+	if(data_ready_delay1[0]) ch1_second[15:0] <= dq_reg;
 	if(data_ready_delay1[2] && ~ch1_64) ch1_ready <= 1;
 	if(data_ready_delay1[0] && ch1_64) ch1_ready <= 1;
 
@@ -214,7 +224,9 @@ always @(posedge clk) begin
 	end
 	if (ch1_reqr) begin
 		saved_addr <= ch1_addr;
+		saved_hi <= ch1_hi;
 	end
+	if (ch1_act) act_hi <= ch1_hi;
 	ch3_ready <= 0;
 
 
@@ -326,7 +338,9 @@ always @(posedge clk) begin
 			end
 			else if(ch1_ac | ch1_act) begin	// Trying to save one clock cycle, by checking for ch1_req here.
 														// Note: this will only work for accesses where we're in STATE_IDLE when ch1_req pulses High.
-				{SDRAM_BA,SDRAM_A} <= {2'b00,ch1_caddr[12:0]}; // no auto precharge
+				// Open the bank that is read first, first: it needs two clocks before the read.
+				{SDRAM_BA,SDRAM_A} <= {1'b0,ch1_64 && (ch1_act?ch1_hi:act_hi),ch1_caddr[12:0]}; // no auto precharge
+				act_swap   <= ch1_64 && (ch1_act?ch1_hi:act_hi);
 				ch         <= 0;
 				command    <= CMD_ACTIVE;
 				state      <= STATE_ACT1;
@@ -345,11 +359,12 @@ always @(posedge clk) begin
 			else if((ch1_rqr | ch1_reqr)) begin	// Trying to save one clock cycle, by checking for ch1_req here.
 														// Note: this will only work for accesses where we're in STATE_IDLE when ch1_req pulses High.
 //				{SDRAM_BA,SDRAM_A} <= {2'b00,2'b00,1'b0,1'b0,ch1_caddr[7:0],1'b0}; // no auto precharge
-				{SDRAM_BA,SDRAM_A} <= {2'b00,2'b00,1'b0,1'b0,ch1_reqr?ch1_addr[10:3]:saved_addr[10:3],1'b0}; // no auto precharge
+				{SDRAM_BA,SDRAM_A} <= {1'b0,ch1_64 && (ch1_reqr?ch1_hi:saved_hi),2'b00,1'b0,1'b0,ch1_reqr?ch1_addr[10:3]:saved_addr[10:3],1'b0}; // no auto precharge
 				command <= CMD_READ;
 				state   <= ch1_64 ? STATE_RW1 : STATE_IDLE_4;
 				data_ready_delay1[CAS_LATENCY+BURST_LENGTH+2] <= 1;
 				saved_addr <= ch1_reqr?ch1_addr[10:3]:saved_addr[10:3];
+				ch1_swap   <= ch1_64 && (ch1_reqr?ch1_hi:saved_hi);
 				saved_wr   <= 0;
 				ch1_rqr <= 0;
 				ch     <= 0;
@@ -413,7 +428,7 @@ always @(posedge clk) begin
 				SDRAM_A[0] <= 1'b1;
 				ch1_ready   <= ch1_64 ? 1'b0 : 1'b1;
 			end else begin
-				{SDRAM_BA,SDRAM_A} <= {2'b01,2'b00,1'b0,1'b0,saved_addr[10:3],1'b0}; // no auto precharge
+				{SDRAM_BA,SDRAM_A} <= {1'b0,~ch1_swap,2'b00,1'b0,1'b0,saved_addr[10:3],1'b0}; // no auto precharge
 				command <= CMD_READ;
 				state   <= STATE_IDLE_4;
 			end;
@@ -442,7 +457,7 @@ always @(posedge clk) begin
 		end
 
 		STATE_ACT2: begin
-			{SDRAM_BA,SDRAM_A} <= {2'b01,ch1_caddr[12:0]}; // no auto precharge
+			{SDRAM_BA,SDRAM_A} <= {1'b0,~act_swap,ch1_caddr[12:0]}; // no auto precharge
 			command    <= CMD_ACTIVE;
 			state      <= STATE_IDLE;
 		end

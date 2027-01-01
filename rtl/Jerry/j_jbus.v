@@ -19,6 +19,7 @@ module _j_jbus
 	input ainen,
 	input seta1,
 	input masterdata,
+	input reads,
 	output [31:0] dout,
 	output [23:0] aout,
 	output dsp16,
@@ -51,7 +52,11 @@ end
 assign d5[15:0] = (dren) ? dr[15:0] : din[15:0];
 
 // JBUS.NET (48) - d1[0-31] : mx2
-assign d1[31:0] = (xdsrc) ? din[31:0] : wd[31:0];
+// A write that loses the grant while d3 is open takes the undriven pins. They still hold the word Jerry
+// had just put there: storew and storeb keep their data, store writes its high half twice, e.g.
+// $5A4A023C becomes $5A4A5A4A.
+wire [31:0] held = {wd[31:16], (dmuxd[1]) ? wd[31:16] : wd[15:0]};
+assign d1[31:0] = (~xdsrc) ? wd[31:0] : (reads) ? din[31:0] : held[31:0];
 
 // JBUS.NET (52) - d1a[8-15] : mx2
 assign d1a[15:8] = (dmuxu[0]) ? d1[7:0] : d1[15:8];

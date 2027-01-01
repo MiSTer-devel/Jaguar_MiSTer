@@ -750,6 +750,7 @@ jaguar #(.SYS_CLK_HZ(SYS_CLK_HZ)) jaguar_inst
 	.dram_addr( dram_address ),
 	.dram_addrp( dram_addressp ),
 	.dram_go_rd( dram_go_rd ),
+	.dram_rd_hi( dram_rd_hi ) ,
 
 
 	.ram_rdy( ram_rdy ) ,		// input  ram_rdy
@@ -1104,7 +1105,7 @@ jaguar_cd_stream cd_stream_inst
 assign cart_q1 = jagcd_on_cart_bus ? cd_stream_q : {DDRAM_DOUT[31:00],DDRAM_DOUT[63:32]};
 
 wire [3:0] dram_oe = (~dram_cas_n) ? ~dram_oe_n[3:0] : 4'b0000;
-wire ram_rdy = ~ch1_64 || ~ch1_req || use_fastram;// && (ch1_ready);	// Latency kludge.
+wire ram_rdy = 1'b1;
 wire d3a;
 wire d3b;
 
@@ -1130,6 +1131,7 @@ wire [63:0] ch1_din = dram_d;	// Write data, from core to SDRAM.
 //wire dram_startwe;
 wire dram_startwep;
 wire dram_go_rd;
+wire dram_rd_hi;
 wire [7:0] dram_be;
 wire [23:0] dram_address;
 wire [10:3] dram_addressp;
@@ -1545,6 +1547,7 @@ sdram sdram
 	.ch1_rnw            (ch1_rnw),
 	.ch1_be             ({ch1_be[7:6], ch1_be[5:4], ch1_be[3:2], ch1_be[1:0]}),
 	.ch1_ready          (ch1a_ready),
+	.ch1_hi             (dram_rd_hi),
 	.ch1_64             (ch1_64),
 
 	.ch2_addr           (cart_ch2_addr),    // 24 bit address for 8bit mode. addr[0] = 0 for 16bit mode for correct operations. 23'h7E0000=24'hFC0000
@@ -1600,6 +1603,7 @@ sdram sdram2
 	.ch1_rnw            (ch1_rnw),
 	.ch1_be             ({4'h0, ch1_be[7:6], ch1_be[5:4]}),
 	.ch1_ready          (ch1b_ready),
+	.ch1_hi             (1'b0),
 	.ch1_64             (0),
 
 	.ch2_addr           ({23'h0}),    // 24 bit address for 8bit mode. addr[0] = 0 for 16bit mode for correct operations.

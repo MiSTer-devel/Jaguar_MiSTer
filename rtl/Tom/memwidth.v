@@ -16,6 +16,7 @@ module _memwidth
 	output lastcycle,
 	output lastc,
 	output [7:0] bm,
+	output [7:0] bmp_next, // bm of the coming cycle, for the SDRAM controller
 	input sys_clk // Generated
 );
 wire [3:0] rw;
@@ -462,6 +463,8 @@ assign bmd[7:1] = mw[1] ? (mw[0] ? {bmp[7:4],bml[3:2],bmw[1]} : {bml[7:6],bmw[5]
 // MEMWIDTH.NET (299) - bmd1[6] : mx2
 // MEMWIDTH.NET (300) - bmd1[7] : mx2
 assign bmd1[7:0] = (bigend) ? {bmd[0],bmd[1],bmd[2],bmd[3],bmd[4],bmd[5],bmd[6],bmd[7]} : bmd[7:0];
+
+assign bmp_next[7:0] = (nextc) ? bmd1[7:0] : bm_[7:0];
 
 // MEMWIDTH.NET (302) - bm[0-7] : slatch
 always @(posedge sys_clk)

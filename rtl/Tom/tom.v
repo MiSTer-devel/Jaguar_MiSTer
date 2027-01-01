@@ -87,6 +87,7 @@ module _tom
 	output d3b,
 	output [7:0] we,
 	output startwep,
+	output [7:0] bmp_next,
 	output startwe,
 	output [10:3] atp,
 	input turbo,
@@ -1122,6 +1123,7 @@ _mem mem_inst
 	.d3b(d3b),
 	.we_(we[7:0]),
 	.startwep(startwep),
+	.bmp_next(bmp_next[7:0]),
 	.startwe_out(startwe),
 	.startcas_out(startcas)
 );

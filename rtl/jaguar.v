@@ -18,6 +18,7 @@ module jaguar #(
 	input               ram_rdy,
 //	output              dram_go,
 	output              dram_go_rd,
+	output reg          dram_rd_hi,  // with dram_go_rd: only data bits 63:32 are wanted
 	output              dram_rw,
 	output      [23:0]  dram_addr,
 	output      [7:0]   dram_be,
@@ -180,6 +181,8 @@ assign dram_rw = xrw_in;
 assign dram_addr[23:0] = xa_in[23:0];
 assign dram_be[7:0] = we[7:0];
 assign dram_startwep = startwep;
+wire [7:0] bmp_next;
+always @(posedge sys_clk) if (ce_26_6_p2) dram_rd_hi <= |bmp_next[7:4] && ~|bmp_next[3:0];
 
 //wire os_rom_ce_n;
 wire os_rom_oe_n;
@@ -1474,6 +1477,7 @@ _tom tom_inst
 	.d3b             (d3b),
 	.we              (we[7:0]),
 	.startwep        (startwep),
+	.bmp_next        (bmp_next[7:0]),
 	.startwe         (startwe),
 	.atp             (dram_addrp[10:3]),
 	.vintbugfix      (vintbugfix),
