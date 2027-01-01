@@ -118,7 +118,7 @@ end
 // 048-063 ....XXXXX.....XX  048 049 050 051 052 053 054 055 056 057 058 059 060 061 062 063
 // 064-079 ................  064 065 066 067 068 069 070 071 072 073 074 075 076 077 078 079
 // 080-095 ..XX.XXXXXXXXXXX  080 081 082 083 084 085 086 087 088 089 090 091 092 093 094 095
-// 096-111 XX..............  096 097 098 099 100 101 102 103 104 105 106 107 108 109 110 111
+// 096-111 XXX.............  096 097 098 099 100 101 102 103 104 105 106 107 108 109 110 111
 // 112-127 ................  112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127
 
 `include "build_id.v"
@@ -156,6 +156,8 @@ localparam CONF_STR = {
 	"P2O[85],Numstick,Off,On;",
 	"P2-;",
 	"d4P2RM,P1+P2 Pause;",
+	"P2-;",
+	"P2O[98],USERIO,JagLink,I2S;",
 	"P2-;",
 	//"P2O[41:40],Light Gun,Disabled,Joy1,Joy2,Mouse;",
 //	"DDP2O[43:42],Cross,Small,Medium,Large,None;",
@@ -673,10 +675,21 @@ wire startcas;
 wire [15:0] aud_16_l;
 wire [15:0] aud_16_r;
 
+// USERIO option bit:
+// 0 = JagLink on USER port
+// 1 = External I2S on USER port using the MT32Pi placement (WS=2, SCK=4, DAT=5)
+wire butch_i2s_wired = status[98];
+
+wire wired_i2s_ws = USER_IN[2];
+wire wired_i2s_sck = USER_IN[4];
+wire wired_i2s_rxd = USER_IN[5];
+
 wire ser_data_in;
 wire ser_data_out;
-assign ser_data_in = USER_IN[2];
-assign USER_OUT[1] = ser_data_out;
+
+// When external I2S is enabled, USER pin 2 is WS, so disconnect JagLink RX/TX.
+assign ser_data_in = butch_i2s_wired ? 1'b1 : USER_IN[2];
+assign USER_OUT[1] = butch_i2s_wired ? 1'b1 : ser_data_out;
 
 wire m68k_clk;
 wire [23:1] m68k_addr;
@@ -840,6 +853,11 @@ jaguar #(.SYS_CLK_HZ(SYS_CLK_HZ)) jaguar_inst
 	.ddreq(1'b1 /*!status[54]*/),
 	.comlynx_tx( ser_data_out ) ,
 	.comlynx_rx( ser_data_in ) ,
+
+	.i2s_wired_override( butch_i2s_wired ),
+	.i2s_wired_i2srxd( wired_i2s_rxd ),
+	.i2s_wired_sck( wired_i2s_sck ),
+	.i2s_wired_ws( wired_i2s_ws ),
 
 	// cheat engine
 	.m68k_clk(m68k_clk),

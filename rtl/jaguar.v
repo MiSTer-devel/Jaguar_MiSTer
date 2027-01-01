@@ -88,6 +88,12 @@ module jaguar #(
 	output              comlynx_tx,
 	input               comlynx_rx,
 
+	// External USER-port I2S override inputs (top-level selected).
+	input               i2s_wired_override,
+	input               i2s_wired_i2srxd,
+	input               i2s_wired_sck,
+	input               i2s_wired_ws,
+
 	output              startcas,
 
 // NOT_NETLIST
@@ -1562,12 +1568,34 @@ wire b_eoe0l = xoel[0];
 wire b_eoe1l = xoel[1];
 wire [31:0] b_dout;
 wire b_doe;
+wire b_i2srxd;
+wire b_sen;
+wire b_sck;
+wire b_ws;
 wire b_ee_cs;
 wire b_ee_sk;
 wire b_ee_dout;
 wire b_ee_din;
+// External I2S stands in for the CD player: it replaces Butch's SCK/WS/RXD into Jerry,
+// so the Jaguar's own software decides what is heard. The USER pins are asynchronous
+// and Jerry's I2S logic runs on sys_clk edges, so synchronize them first.
+reg [1:0] ext_sck_s = 2'b00;
+reg [1:0] ext_ws_s = 2'b00;
+reg [1:0] ext_rxd_s = 2'b00;
+always @(posedge sys_clk) begin
+	ext_sck_s <= {ext_sck_s[0], i2s_wired_sck};
+	ext_ws_s <= {ext_ws_s[0], i2s_wired_ws};
+	ext_rxd_s <= {ext_rxd_s[0], i2s_wired_i2srxd};
+end
+wire b_xsck_oe = i2s_wired_override ? 1'b1 : b_sen;
+wire b_xsck_out = i2s_wired_override ? ext_sck_s[1] : b_sck;
+wire b_xws_oe = b_xsck_oe;
+wire b_xws_out = i2s_wired_override ? ext_ws_s[1] : b_ws;
 wire b_eint;
 wire [31:0] cart_qt = b_doe ? b_dout : cart_q;
+
+assign j_xi2srxd = i2s_wired_override ? ext_rxd_s[1] : b_i2srxd;
+
 _butch butch_inst
 (
 	.resetl          (xresetl),
@@ -1590,11 +1618,11 @@ _butch butch_inst
 	.audwaitl        (audwaitl),
 	.aud_cbusy       (aud_busy),
 	.cdg_in          (cdg_in[63:0]),
-	.i2srxd          (j_xi2srxd),
+	.i2srxd          (b_i2srxd),
 	.eint            (b_eint),
-	.sen             (b_xsck_oe),
-	.sck             (b_xsck_out),
-	.ws              (b_xws_out),
+	.sen             (b_sen),
+	.sck             (b_sck),
+	.ws              (b_ws),
 	.override        (b_override),
 	.aud_ce          (aud_ce),
 	.aud_sess        (aud_sess),
@@ -1619,10 +1647,6 @@ _butch butch_inst
 	.cd_sector2448   (cd_sector2448),
 	.sys_clk         (sys_clk)
 );
-wire b_xsck_oe;
-wire b_xsck_out;
-wire b_xws_oe = b_xsck_oe;
-wire b_xws_out;
 wire hackbus;
 wire hackbus1;
 wire hackbus2;
