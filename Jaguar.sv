@@ -820,7 +820,7 @@ jaguar #(.SYS_CLK_HZ(SYS_CLK_HZ)) jaguar_inst
 	.startcas( startcas ) ,
 
 	.turbo( 0),//status[3] ) ,
-	.vintbugfix( max_compat ),
+	.vintbugfix( 1'b1 ),
 	.olpbugfix( max_compat ),
 	.cd_en( cd_drive_en ),
 	.cart_ee_en( cart_present && ~memtrack ),
