@@ -143,7 +143,7 @@ assign dm0t[3] = ~(~gourd & ~gourz & dm0t[1]);
 assign dm0t[4] = ~(shadeadd & dm0t[1]);
 
 // DCONTROL.NET (138) - daddmode[0] : nd4p
-assign daddmode[0] = ~(&dm0t[4:0]);
+assign daddmode[0] = ~(&dm0t[4:2] & dm0t[0]);
 
 // DCONTROL.NET (140) - dm1t0 : nd4
 assign dm1t[0] = ~(dwrite & gourd_obuf & atick[1] & ~topben);
